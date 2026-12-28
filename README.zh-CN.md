@@ -1,4 +1,10 @@
 <!-- markdown-translator:2f184c4f867c4bb3d5ae2b748a32fcd9040a93be16af04673b4d6e32d5028359 -->
+<!-- ai-translation-notice -->
+> [!NOTE]
+> **AI 翻译提示**：本中文版 README 由 GitHub Actions 调用 AI 翻译机器人
+> [markdown-translator](https://github.com/ikhsan3adi/markdown-translator)（`ikhsan3adi/markdown-translator@v3`）自动翻译生成，可能存在误译或术语偏差。
+> 如有疑问，请以英文原文 [README.md](README.md) 为准；欢迎通过 Issue 反馈翻译问题。
+
 # xlide
 
 [![Latest release](https://img.shields.io/github/v/release/WilliamSmithEdward/xlide_vbide)](https://github.com/WilliamSmithEdward/xlide_vbide/releases/latest)
