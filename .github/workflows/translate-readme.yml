@@ -1,0 +1,112 @@
+name: Translate README
+
+on:
+  push:
+    branches:
+      - zh-cn-readme
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  translate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # translate.google.com answers GitHub-hosted runners with HTTP 429. The relay answers the
+      # action's calls for translate.google.com through clients5.google.com instead.
+      - name: Start the local translate relay
+        shell: bash
+        run: |
+          relay_dir=/tmp/translate-relay
+          mkdir -p "$relay_dir"
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$relay_dir/key.pem" -out "$relay_dir/cert.pem" -days 1 \
+            -subj "/CN=translate.google.com" \
+            -addext "subjectAltName=DNS:translate.google.com,DNS:translate.googleapis.com" 2>/dev/null
+          echo "127.0.0.1 translate.google.com translate.googleapis.com" | sudo tee -a /etc/hosts >/dev/null
+          sudo env RELAY_PORT=443 "$(command -v node)" "$GITHUB_WORKSPACE/.github/scripts/translate-relay.mjs" \
+            "$relay_dir/cert.pem" "$relay_dir/key.pem" > "$relay_dir/relay.log" 2>&1 &
+          echo $! > "$relay_dir/relay.pid"
+          for i in $(seq 1 50); do
+            if ss -ltn | grep -q '127\.0\.0\.1:443 '; then
+              echo "Translate relay is listening on 127.0.0.1:443"
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "Translate relay did not start:"
+          cat "$relay_dir/relay.log" || true
+          exit 1
+
+      - name: Translate README.md to Simplified Chinese
+        uses: ikhsan3adi/markdown-translator@v3
+        env:
+          NODE_EXTRA_CA_CERTS: /tmp/translate-relay/cert.pem
+        with:
+          LANG: zh-CN
+          FILES: README.md
+          COMMIT: true
+          PUSH: true
+          INCREMENTAL: true
+
+      - name: Insert the AI translation notice card
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          target = Path("README.zh-CN.md")
+          marker = "<!-- ai-translation-notice -->"
+          text = target.read_text(encoding="utf-8")
+
+          if marker in text:
+              print("AI translation notice already present.")
+              raise SystemExit(0)
+
+          newline = text.find("\n")
+          first_line = text[:newline] if newline != -1 else text
+          if not first_line.startswith("<!-- markdown-translator:"):
+              raise SystemExit("README.zh-CN.md is missing the markdown-translator hash header.")
+
+          header = text[: newline + 1]
+          body = text[newline + 1 :]
+          notice = (
+              f"{marker}\n"
+              "> [!NOTE]\n"
+              "> **AI 翻译提示**：本中文版 README 由 GitHub Actions 调用 AI 翻译机器人\n"
+              "> [markdown-translator](https://github.com/ikhsan3adi/markdown-translator)"
+              "（`ikhsan3adi/markdown-translator@v3`）自动翻译生成，可能存在误译或术语偏差。\n"
+              "> 如有疑问，请以英文原文 [README.md](README.md) 为准；欢迎通过 Issue 反馈翻译问题。\n\n"
+          )
+          target.write_text(header + notice + body, encoding="utf-8")
+          print("Inserted AI translation notice.")
+          PY
+
+      - name: Commit the notice card when it changed
+        shell: bash
+        run: |
+          if git diff --quiet -- README.zh-CN.md; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.zh-CN.md
+          git commit -m "docs: add AI translation notice to README.zh-CN.md"
+          git push
+
+      - name: Stop the translate relay
+        if: always()
+        shell: bash
+        run: |
+          if [ -f /tmp/translate-relay/relay.pid ]; then
+            sudo kill "$(cat /tmp/translate-relay/relay.pid)" 2>/dev/null || true
+          fi
+          if [ -f /tmp/translate-relay/relay.log ]; then
+            tail -n 5 /tmp/translate-relay/relay.log || true
+          fi
