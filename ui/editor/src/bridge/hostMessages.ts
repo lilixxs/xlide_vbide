@@ -92,6 +92,7 @@ export class PendingRequests {
   readonly scm = new RequestTable<Record<string, unknown>>();
   readonly powerQuery = new RequestTable<Record<string, unknown>>();
   readonly api = new RequestTable<Record<string, unknown>>();
+  readonly settingsSync = new RequestTable<Record<string, unknown>>();
 }
 
 export interface ResumeDocumentDragPayload {
@@ -111,6 +112,7 @@ export interface HostMessageContext {
   readonly transport: HostTransport;
   readonly documents: DocumentStore;
   readonly pending: PendingRequests;
+  onSettingsSyncStatus?: (status: Record<string, unknown>) => void;
   getShell(): Shell | null;
   getWorkspace(): Workspace | null;
   getSearchWidget(): SearchWidget | null;
@@ -608,6 +610,19 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
         parseJsonReply(message.json, { error: uiT("ui.vbide.bridge.hostAnswerUnreadable") }),
       );
       return;
+    case "settingsSyncResult": {
+      const parsed = parseJsonReply(message.json, {
+        ok: false,
+        errorCode: "Unreadable",
+        message: uiT("ui.vbide.bridge.hostAnswerUnreadable"),
+      });
+      if (message.id === 0) {
+        ctx.onSettingsSyncStatus?.(parsed);
+      } else {
+        ctx.pending.settingsSync.settle(message.id, parsed);
+      }
+      return;
+    }
     case "referenceMapResult":
       ctx.pending.referenceMaps.settle(message.id, {
         map: message.map ?? null,

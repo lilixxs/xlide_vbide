@@ -602,3 +602,23 @@ with `xlide-register --apply --bitness x86 --shim <path>`. And the analyzer stil
 field for them, and half an answer (turning `#If Win64` off through the project's constants while
 the `PtrSafe` rule still reads the host as 64-bit) would report correct 32-bit declarations as
 errors. That is asked for upstream; until then a 32-bit host sees the 64-bit reading of its code.
+
+## 21. Settings Backup & Sync runs in the host shim with isolated state
+
+Status: decided and implemented 2026-12-30.
+
+Portable user preferences (core editor settings, custom themes, keybinding overrides, pinned
+toolbar items, analysis rule overrides, snippets, and pane layout) can be exported to JSON,
+imported with a two-column diff preview, and synced across machines via WebDAV or GitHub Secret
+Gists. Machine-specific and security-sensitive fields (`projects.ignored`, `api.enabled`,
+`sync.engine`, native window bounds, `updateSkipped`, and VBA source-sync `sync.json`) are
+excluded by design.
+
+Following decision 19, all network requests, credential protection, and Win32 file pickers live
+in the C# NativeAOT shim rather than the WebView2 page. Backend configuration, credentials and
+remembered encryption passphrases protected with Windows DPAPI (`CurrentUser`), and
+per-backend three-way merge baselines are stored in a dedicated `settings-sync.json` file
+through `UserStateStore`, keeping them separate from VBA source-sync `sync.json`. Cloud
+requests disable automatic redirects, enforce a 2 MiB payload limit and a 30-second timeout,
+reject public Gists, and optionally wrap backups in an AES-256-GCM envelope whose key is
+derived with PBKDF2-SHA256 (600,000 iterations).

@@ -35,6 +35,10 @@ import {
   MIN_UI_FONT_SIZE,
   type EditorSettings,
 } from "./settings.js";
+import {
+  createSettingsBackupSyncPanel,
+} from "./settingsBackupSyncPanel.js";
+import type { SettingsSyncClient } from "./settingsSyncTypes.js";
 import { sf, sfSlot } from "./sf.js";
 
 interface SettingChoiceItem {
@@ -43,7 +47,14 @@ interface SettingChoiceItem {
   group?: string;
 }
 
-type SettingsCategory = "appearance" | "editor" | "explorer" | "badges" | "designer" | "sync";
+type SettingsCategory =
+  | "appearance"
+  | "editor"
+  | "explorer"
+  | "badges"
+  | "designer"
+  | "sync"
+  | "backup";
 
 const SETTINGS_CATEGORIES: readonly { id: SettingsCategory | "all"; labelKey: string }[] = [
   { id: "all", labelKey: "ui.vbide.settings.cat.all" },
@@ -53,6 +64,7 @@ const SETTINGS_CATEGORIES: readonly { id: SettingsCategory | "all"; labelKey: st
   { id: "badges", labelKey: "ui.vbide.settings.cat.badges" },
   { id: "designer", labelKey: "ui.vbide.settings.cat.designer" },
   { id: "sync", labelKey: "ui.vbide.settings.cat.sync" },
+  { id: "backup", labelKey: "ui.vbide.settings.cat.backup" },
 ];
 
 type SettingRowDefinition =
@@ -578,6 +590,7 @@ export function openSettingsDialog(
   closed: () => void,
   onResetAll?: () => void,
   onOpenNativeOptions?: () => void,
+  settingsSync?: SettingsSyncClient,
 ): void {
   if (focusExistingModal("settings-backdrop", "#settings-card select, #settings-card input")) {
     return;
@@ -1395,6 +1408,23 @@ export function openSettingsDialog(
       }
     });
     rowsHost.appendChild(row);
+  }
+
+  if (settingsSync) {
+    ensureSectionHeader("backup");
+    const backupPanel = createSettingsBackupSyncPanel(settingsSync);
+    const backupEntry = {
+      row: backupPanel.element,
+      category: "backup" as SettingsCategory,
+      text: backupPanel.searchText(),
+    };
+    optionRows.push(backupEntry);
+    refreshers.push(() => backupPanel.refresh());
+    copyUpdaters.push(() => {
+      backupPanel.updateCopy();
+      backupEntry.text = backupPanel.searchText();
+    });
+    rowsHost.appendChild(backupPanel.element);
   }
 
   const refreshLanguageCopyInPlace = (): void => {

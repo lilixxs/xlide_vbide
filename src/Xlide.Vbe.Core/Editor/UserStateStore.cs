@@ -10,6 +10,7 @@ public sealed class UserStateStore
     public const string SettingsFile = "settings.json";
     public const string SyncFile = "sync.json";
     public const string UiFile = "ui-state.json";
+    public const string SettingsSyncFile = "settings-sync.json";
 
     public UserStateStore(string localApplicationData)
     {
@@ -20,7 +21,7 @@ public sealed class UserStateStore
     public string Root { get; }
 
     public string PathFor(string document) =>
-        document is SettingsFile or SyncFile or UiFile
+        document is SettingsFile or SyncFile or UiFile or SettingsSyncFile
             ? Path.Combine(Root, document)
             : throw new ArgumentException("Unknown preference document.", nameof(document));
 

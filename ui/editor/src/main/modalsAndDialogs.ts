@@ -108,6 +108,9 @@ export function createModalsAndDialogs(deps: ModalsAndDialogsDeps): ModalsAndDia
           id: "nativeVbeOptions",
           target: "host",
         }),
+      {
+        request: (action, args, body) => bridge.requestSettingsSync(action, args, body),
+      },
     );
   };
 

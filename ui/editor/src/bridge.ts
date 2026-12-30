@@ -960,6 +960,22 @@ export class EditorBridge {
     );
   }
 
+  requestSettingsSync(
+    action: string,
+    args: Record<string, string> = {},
+    body?: string,
+  ): Promise<Record<string, unknown>> {
+    const payload: Record<string, string> = { action, ...args };
+    if (body !== undefined) {
+      payload.body = body;
+    }
+    return this.pending.settingsSync.ask(
+      () => ({ ok: false, errorCode: "Timeout", message: uiT("ui.vbide.bridge.editorTimedOut") }),
+      45000,
+      (id) => this.transport.post({ type: "settingsSync", id, ...payload }),
+    );
+  }
+
   // --- Debugging, Documents, Search, Commands & Diagnostics ---
 
   isInBreakMode(): boolean {

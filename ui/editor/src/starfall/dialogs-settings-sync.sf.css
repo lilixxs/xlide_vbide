@@ -1,0 +1,216 @@
+// Settings Backup & Sync panel and child modals.
+
+@layer sf.utilities {
+  .sbs-panel {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sbs-section {
+    padding: 12px 16px;
+    border-top: 1px solid $color.border-subtle;
+  }
+
+  .sbs-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .sbs-title {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    @include xl-truncate-rules();
+  }
+
+  .sbs-grid2,
+  .sbs-presets {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 10px;
+    margin-top: 8px;
+  }
+
+  .sbs-presets {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .sbs-card-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 0;
+    padding: 6px 9px;
+    border: 1px solid $color.widget-border;
+    border-radius: $radius.md;
+    background: transparent;
+    color: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .sbs-card-btn.active {
+    border-color: $color.accent;
+    background: $color.selection-highlight;
+  }
+
+  .sbs-meta {
+    width: 100%;
+    font-family: $font.mono;
+    font-size: 10px;
+    color: $color.muted;
+    @include xl-truncate-rules();
+  }
+
+  .sbs-banner,
+  .sbs-alert {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border: 1px solid $color.widget-border;
+    border-radius: $radius.md;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .sbs-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sbs-banner[data-tone="error"],
+  .sbs-alert {
+    border-color: $color.error-border;
+    background: $color.error-bg;
+  }
+
+  .sbs-chip {
+    padding: 2px 7px;
+    border: 1px solid $color.widget-border;
+    border-radius: $radius.pill;
+    font-size: 10px;
+    color: $color.muted;
+    white-space: nowrap;
+  }
+
+  .sbs-chip[data-tone="good"] {
+    border-color: $color.success;
+    color: $color.success;
+  }
+
+  .sbs-chip[data-tone="error"] {
+    border-color: $color.error-border;
+    color: $color.error;
+  }
+
+  .sbs-chip[data-tone="warning"] {
+    border-color: $color.warning;
+    color: $color.warning;
+  }
+
+  .sbs-paste {
+    margin-top: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 1px solid $color.edge;
+    border-radius: $radius.sm;
+    background: $color.input-bg;
+    color: $color.input-fg;
+    font-family: $font.mono;
+    font-size: 11px;
+  }
+
+  .sbs-passbox {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    align-items: end;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 8px;
+    border: 1px solid $color.widget-border;
+    border-radius: $radius.md;
+  }
+
+  #sbs-connection-card,
+  #sbs-delete-card {
+    width: min(480px, calc(100vw - 32px));
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  #sbs-merge-card {
+    width: min(1000px, calc(100vw - 32px));
+    max-height: 84vh;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .sbs-merge-diff {
+    flex: 1 1 200px;
+    min-height: 140px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    border: 1px solid $color.widget-border;
+    border-radius: $radius.md;
+    background: $color.bg;
+  }
+
+  /* JSON diff lines wrap inside the fixed preferred width so full plaintext values remain readable. */
+  .sbs-merge-diff .sync-code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: visible;
+    text-overflow: clip;
+    padding: 2px 8px;
+    border-inline-start: 1px solid $color.border-subtle;
+  }
+
+  .sbs-merge-diff .sync-code.is-applied {
+    box-shadow: inset 0 0 0 1px $color.accent;
+    background: $color.selection-highlight;
+  }
+
+  .sbs-merge-items {
+    flex: 0 1 190px;
+    min-height: 76px;
+    overflow-y: auto;
+    border: 1px solid $color.border-subtle;
+    border-radius: $radius.md;
+    padding: 4px 10px;
+  }
+
+  .sbs-merge-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 2px;
+    border-top: 1px solid $color.border-subtle;
+  }
+
+  .sbs-merge-item.unresolved,
+  .sbs-merge-diff .sync-diff-row.unresolved {
+    background: $color.error-bg;
+  }
+
+  @media (max-width: 640px) {
+    .sbs-grid2,
+    .sbs-passbox,
+    .sbs-merge-item {
+      grid-template-columns: 1fr;
+    }
+
+    .sbs-presets {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+}
