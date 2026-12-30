@@ -12,11 +12,9 @@ public static class SettingsThreeWayMerge
 {
     public const string SideLocal = "local";
     public const string SideRemote = "cloud";
-
     private static readonly HashSet<string> ExpandableSettingMaps = new(StringComparer.Ordinal)
     {
-        SettingsBackupSerializer.KeyCustomThemes,
-        SettingsBackupSerializer.KeyKeybindings,
+        SettingsBackupSerializer.KeyCustomThemes, SettingsBackupSerializer.KeyKeybindings,
         SettingsBackupSerializer.KeyRuleOverrides
     };
 
@@ -37,14 +35,13 @@ public static class SettingsThreeWayMerge
         var baseFlat = baseline is not null ? Flatten(baseline) : null;
 
         var allKeys = new SortedSet<string>(StringComparer.Ordinal);
+
         foreach (var k in localFlat.Keys) allKeys.Add(k);
+
         foreach (var k in remoteFlat.Keys) allKeys.Add(k);
 
         var items = new List<MergeDiffItem>();
-        var rows = new List<MergeDiffRow>
-        {
-            new(1, "{", 1, "{", "same", null)
-        };
+        var rows = new List<MergeDiffRow> { new(1, "{", 1, "{", "same", null) };
 
         var lineLocal = 2;
         var lineRemote = 2;
@@ -66,8 +63,12 @@ public static class SettingsThreeWayMerge
             var hasBase = baseFlat is not null && baseFlat.TryGetValue(flatKey, out baseVal);
             var baseText = hasBase ? CanonicalText(baseVal) : string.Empty;
 
-            var localChanged = baseFlat is null || hasLocal != hasBase || !string.Equals(localText, baseText, StringComparison.Ordinal);
-            var remoteChanged = baseFlat is null || hasRemote != hasBase || !string.Equals(remoteText, baseText, StringComparison.Ordinal);
+            var localChanged = baseFlat is null
+                || hasLocal != hasBase
+                || !string.Equals(localText, baseText, StringComparison.Ordinal);
+            var remoteChanged = baseFlat is null
+                || hasRemote != hasBase
+                || !string.Equals(remoteText, baseText, StringComparison.Ordinal);
 
             string kind;
             string? recommended;
@@ -79,11 +80,13 @@ public static class SettingsThreeWayMerge
                     kind = "added";
                     recommended = SideRemote;
                 }
+
                 else if (hasLocal && !hasRemote)
                 {
                     kind = "localOnly";
                     recommended = SideLocal;
                 }
+
                 else
                 {
                     kind = "conflict";
@@ -91,11 +94,13 @@ public static class SettingsThreeWayMerge
                     conflicts++;
                 }
             }
+
             else if (remoteChanged)
             {
                 kind = !hasLocal ? "added" : "modified";
                 recommended = SideRemote;
             }
+
             else
             {
                 kind = !hasRemote ? "localOnly" : "modified";
@@ -134,12 +139,7 @@ public static class SettingsThreeWayMerge
 
         rows.Add(new MergeDiffRow(lineLocal, "}", lineRemote, "}", "same", null));
 
-        return new MergeDiffResult(
-            Items: items,
-            Rows: rows,
-            ConflictCount: conflicts,
-            IsNoOp: items.Count == 0
-        );
+        return new MergeDiffResult(Items: items, Rows: rows, ConflictCount: conflicts, IsNoOp: items.Count == 0);
     }
 
     /// <summary>
@@ -175,17 +175,20 @@ public static class SettingsThreeWayMerge
                 {
                     mergedFlat[item.Id] = lv.Clone();
                 }
+
                 else
                 {
                     mergedFlat.Remove(item.Id);
                 }
             }
+
             else
             {
                 if (remoteFlat.TryGetValue(item.Id, out var rv))
                 {
                     mergedFlat[item.Id] = rv.Clone();
                 }
+
                 else
                 {
                     mergedFlat.Remove(item.Id);
@@ -209,6 +212,7 @@ public static class SettingsThreeWayMerge
                     result[$"{key}.{child.Name}"] = child.Value.Clone();
                 }
             }
+
             else
             {
                 result[key] = val.Clone();
@@ -224,6 +228,7 @@ public static class SettingsThreeWayMerge
                     result[$"uiState.{uiKey}.{child.Name}"] = child.Value.Clone();
                 }
             }
+
             else
             {
                 result[$"uiState.{uiKey}"] = uiVal.Clone();
@@ -233,10 +238,7 @@ public static class SettingsThreeWayMerge
         return result;
     }
 
-    private static SettingsBackupEnvelope Unflatten(
-        Dictionary<string, JsonElement> flat,
-        SettingsSyncScope scope
-    )
+    private static SettingsBackupEnvelope Unflatten(Dictionary<string, JsonElement> flat, SettingsSyncScope scope)
     {
         var settings = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var uiState = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -262,9 +264,11 @@ public static class SettingsThreeWayMerge
             var matchedMap = ExpandableSettingMaps.FirstOrDefault(
                 m => flatKey.StartsWith(m + ".", StringComparison.Ordinal)
             );
+
             if (matchedMap is not null)
             {
                 var entryKey = flatKey[(matchedMap.Length + 1)..];
+
                 if (!groupedSettingMaps.TryGetValue(matchedMap, out var bucket))
                 {
                     bucket = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -302,9 +306,11 @@ public static class SettingsThreeWayMerge
     private static JsonElement BuildObjectElement(Dictionary<string, JsonElement> entries)
     {
         using var stream = new MemoryStream();
+
         using (var writer = new Utf8JsonWriter(stream))
         {
             writer.WriteStartObject();
+
             foreach (var key in entries.Keys.OrderBy(static k => k, StringComparer.Ordinal))
             {
                 writer.WritePropertyName(key);
@@ -344,6 +350,7 @@ public static class SettingsThreeWayMerge
     private static string CanonicalText(JsonElement element)
     {
         using var stream = new MemoryStream();
+
         using (var writer = new Utf8JsonWriter(stream))
         {
             WriteCanonical(writer, element);
@@ -358,7 +365,10 @@ public static class SettingsThreeWayMerge
         {
             case JsonValueKind.Object:
                 writer.WriteStartObject();
-                foreach (var prop in element.EnumerateObject().OrderBy(static p => p.Name, StringComparer.Ordinal))
+
+                foreach (var prop in element
+                    .EnumerateObject()
+                    .OrderBy(static p => p.Name, StringComparer.Ordinal))
                 {
                     writer.WritePropertyName(prop.Name);
                     WriteCanonical(writer, prop.Value);
@@ -369,6 +379,7 @@ public static class SettingsThreeWayMerge
 
             case JsonValueKind.Array:
                 writer.WriteStartArray();
+
                 foreach (var item in element.EnumerateArray())
                 {
                     WriteCanonical(writer, item);

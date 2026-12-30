@@ -709,7 +709,8 @@ export const CANONICAL_VBIDE_UI_MESSAGES: Readonly<Record<string, string>> = {
   "ui.vbide.settings.backup.connection.gistPlaceholder": "Leave empty to create a new Secret Gist",
   "ui.vbide.settings.backup.connection.savedPlaceholder": "Leave empty to keep saved secret",
   "ui.vbide.settings.backup.connection.allowInsecureHttp": "Allow unencrypted HTTP connection",
-  "ui.vbide.settings.backup.connection.warning": "If you set a password, remember it. Losing it prevents decryption and makes sync impossible.",
+  "ui.vbide.settings.backup.connection.warning":
+    "If you set a password, remember it. Losing it prevents decryption and makes sync impossible.",
   "ui.vbide.settings.backup.connection.clear": "Clear Connection",
   "ui.vbide.settings.backup.connection.test": "Test",
   "ui.vbide.settings.backup.connection.save": "Save",
@@ -739,7 +740,8 @@ export const CANONICAL_VBIDE_UI_MESSAGES: Readonly<Record<string, string>> = {
   "ui.vbide.settings.backup.merge.kind.localOnly": "Local only",
   "ui.vbide.settings.backup.merge.kind.modified": "Modified",
   "ui.vbide.settings.backup.delete.title": "Delete Cloud Backup",
-  "ui.vbide.settings.backup.delete.detail": "This deletes only the settings backup on {backend}. Local settings and the connection are kept. Automatic sync is paused.",
+  "ui.vbide.settings.backup.delete.detail":
+    "This deletes only the settings backup on {backend}. Local settings and the connection are kept. Automatic sync is paused.",
   "ui.vbide.settings.backup.delete.instruction": "Type DELETE to confirm",
   "ui.vbide.settings.backup.delete.confirm": "Delete Cloud",
   "ui.vbide.settings.backup.delete.failed": "Delete failed.",

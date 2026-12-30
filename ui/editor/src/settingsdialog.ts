@@ -35,9 +35,7 @@ import {
   MIN_UI_FONT_SIZE,
   type EditorSettings,
 } from "./settings.js";
-import {
-  createSettingsBackupSyncPanel,
-} from "./settingsBackupSyncPanel.js";
+import { createSettingsBackupSyncPanel } from "./settingsBackupSyncPanel.js";
 import type { SettingsSyncClient } from "./settingsSyncTypes.js";
 import { sf, sfSlot } from "./sf.js";
 
@@ -48,13 +46,7 @@ interface SettingChoiceItem {
 }
 
 type SettingsCategory =
-  | "appearance"
-  | "editor"
-  | "explorer"
-  | "badges"
-  | "designer"
-  | "sync"
-  | "backup";
+  "appearance" | "editor" | "explorer" | "badges" | "designer" | "sync" | "backup";
 
 const SETTINGS_CATEGORIES: readonly { id: SettingsCategory | "all"; labelKey: string }[] = [
   { id: "all", labelKey: "ui.vbide.settings.cat.all" },

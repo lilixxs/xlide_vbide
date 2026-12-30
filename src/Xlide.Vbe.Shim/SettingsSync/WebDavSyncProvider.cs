@@ -18,7 +18,6 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
     public const string BackupFileName = "xlide-settings.json";
     private static readonly HttpMethod PropfindMethod = new("PROPFIND");
     private static readonly HttpMethod MkcolMethod = new("MKCOL");
-
     private readonly Uri _baseDirectoryUri;
     private readonly Uri _backupFileUri;
     private readonly string _basicAuthHeader;
@@ -34,6 +33,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
     )
     {
         _baseDirectoryUri = ValidateAndNormalizeUrl(url, allowInsecureHttp);
+
         if (string.IsNullOrWhiteSpace(username) || username.Contains(':', StringComparison.Ordinal))
         {
             throw new SyncProviderException(SyncProviderErrorCode.AuthFailed, "WebDAV username is invalid.");
@@ -52,6 +52,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
             _http = httpClient;
             _ownsHttp = false;
         }
+
         else
         {
             _http = CreateHttpClient();
@@ -73,7 +74,11 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
             throw new SyncProviderException(SyncProviderErrorCode.NotConfigured, "WebDAV URL is not a valid address.");
         }
 
-        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+        if (
+            !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Query)
+            || !string.IsNullOrEmpty(uri.Fragment)
+        )
         {
             throw new SyncProviderException(
                 SyncProviderErrorCode.NotConfigured,
@@ -91,9 +96,13 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
                 );
             }
         }
+
         else if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
-            throw new SyncProviderException(SyncProviderErrorCode.NotConfigured, "WebDAV URL must use https:// or http://.");
+            throw new SyncProviderException(
+                SyncProviderErrorCode.NotConfigured,
+                "WebDAV URL must use https:// or http://."
+            );
         }
 
         var normalized = uri.AbsoluteUri.EndsWith('/') ? uri.AbsoluteUri : uri.AbsoluteUri + "/";
@@ -111,6 +120,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
         );
 
         using var response = await SendAsync(request, cancellation).ConfigureAwait(false);
+
         if (response.StatusCode is HttpStatusCode.MultiStatus or HttpStatusCode.OK)
         {
             return new ProviderTestResult(true, null, null, _backupFileUri.AbsoluteUri);
@@ -155,6 +165,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
     )
     {
         ArgumentNullException.ThrowIfNull(content);
+
         if (Encoding.UTF8.GetByteCount(content) > SettingsBackupSerializer.MaxBackupBytes)
         {
             throw new SyncProviderException(SyncProviderErrorCode.PayloadTooLarge, "Backup exceeds 2 MiB limit.");
@@ -164,24 +175,35 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
         {
             // Server does not provide strong ETag: verify content hash before writing.
             var latest = await ReadAsync(cancellation).ConfigureAwait(false);
-            if (!latest.Exists || !string.Equals(latest.ContentSha256, expectedPrevious.ContentSha256, StringComparison.Ordinal))
+
+            if (
+                !latest.Exists
+                || !string.Equals(latest.ContentSha256, expectedPrevious.ContentSha256, StringComparison.Ordinal)
+            )
             {
                 throw new SyncProviderException(SyncProviderErrorCode.Conflict, "Remote backup changed before write.");
             }
         }
 
         var response = await PutOnceAsync(content, expectedPrevious, cancellation).ConfigureAwait(false);
+
         using (response)
         {
-            if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Conflict && expectedPrevious is not { Exists: true })
+            if (
+                response.StatusCode is HttpStatusCode.NotFound
+                    or HttpStatusCode.Conflict
+                    && expectedPrevious is not { Exists: true }
+            )
             {
                 await EnsureParentCollectionAsync(cancellation).ConfigureAwait(false);
                 using var retry = await PutOnceAsync(content, expectedPrevious, cancellation).ConfigureAwait(false);
+
                 if (!retry.IsSuccessStatusCode)
                 {
                     ThrowForStatus(retry.StatusCode);
                 }
             }
+
             else if (!response.IsSuccessStatusCode)
             {
                 ThrowForStatus(response.StatusCode);
@@ -191,6 +213,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
         // Read back to verify written content matches byte-for-byte.
         var expectedHash = ComputeSha256(content);
         var verified = await ReadAsync(cancellation).ConfigureAwait(false);
+
         if (!verified.Exists || !string.Equals(verified.ContentSha256, expectedHash, StringComparison.Ordinal))
         {
             throw new SyncProviderException(SyncProviderErrorCode.Conflict, "Post-write verification failed.");
@@ -202,6 +225,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
     public async Task DeleteAsync(RemoteBackupReadResult expectedPrevious, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(expectedPrevious);
+
         if (!expectedPrevious.Exists)
         {
             return;
@@ -210,6 +234,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
         if (!expectedPrevious.HasStrongVersion)
         {
             var latest = await ReadAsync(cancellation).ConfigureAwait(false);
+
             if (!latest.Exists)
             {
                 return;
@@ -222,12 +247,14 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
         }
 
         using var request = CreateRequest(HttpMethod.Delete, _backupFileUri);
+
         if (expectedPrevious.HasStrongVersion && !string.IsNullOrEmpty(expectedPrevious.Version))
         {
             request.Headers.TryAddWithoutValidation("If-Match", expectedPrevious.Version);
         }
 
         using var response = await SendAsync(request, cancellation).ConfigureAwait(false);
+
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return;
@@ -254,10 +281,12 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
     )
     {
         using var request = CreateRequest(HttpMethod.Put, _backupFileUri);
+
         if (expectedPrevious is null || !expectedPrevious.Exists)
         {
             request.Headers.TryAddWithoutValidation("If-None-Match", "*");
         }
+
         else if (expectedPrevious.HasStrongVersion && !string.IsNullOrEmpty(expectedPrevious.Version))
         {
             request.Headers.TryAddWithoutValidation("If-Match", expectedPrevious.Version);
@@ -270,6 +299,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
     private async Task EnsureParentCollectionAsync(CancellationToken cancellation)
     {
         var segments = _baseDirectoryUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+
         if (segments.Length <= 1)
         {
             // Never attempt to MKCOL the server root collection.
@@ -277,9 +307,14 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
         }
 
         var builder = new StringBuilder();
+
         for (var i = 0; i < segments.Length; i++)
         {
-            builder.Append('/').Append(segments[i]).Append('/');
+            builder
+                .Append('/')
+                .Append(segments[i])
+                .Append('/');
+
             if (i == 0)
             {
                 continue;
@@ -288,6 +323,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
             var colUri = new Uri(_baseDirectoryUri.GetLeftPart(UriPartial.Authority) + builder);
             using var req = CreateRequest(MkcolMethod, colUri);
             using var resp = await SendAsync(req, cancellation).ConfigureAwait(false);
+
             if (resp.StatusCode is not (HttpStatusCode.Created or HttpStatusCode.MethodNotAllowed or HttpStatusCode.OK))
             {
                 // Ignore if collection already exists; surface hard auth/network errors.
@@ -318,6 +354,7 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
                 .ConfigureAwait(false);
 
             var status = (int)response.StatusCode;
+
             if (status is >= 300 and < 400)
             {
                 response.Dispose();
@@ -329,36 +366,62 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
 
             return response;
         }
+
         catch (SyncProviderException)
         {
             throw;
         }
+
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new SyncProviderException(SyncProviderErrorCode.Timeout, "WebDAV request timed out after 30 seconds.");
+            throw new SyncProviderException(
+                SyncProviderErrorCode.Timeout,
+                "WebDAV request timed out after 30 seconds."
+            );
         }
+
         catch (HttpRequestException ex)
         {
-            throw new SyncProviderException(SyncProviderErrorCode.NetworkError, $"WebDAV network error: {ex.Message.Trim()}");
+            throw new SyncProviderException(
+                SyncProviderErrorCode.NetworkError,
+                $"WebDAV network error: {ex.Message.Trim()}"
+            );
         }
     }
 
-    private static async Task<string> ReadLimitedStringAsync(HttpResponseMessage response, CancellationToken cancellation)
+    private static async Task<string> ReadLimitedStringAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellation
+    )
     {
         if (response.Content.Headers.ContentLength is > SettingsBackupSerializer.MaxBackupBytes)
         {
-            throw new SyncProviderException(SyncProviderErrorCode.PayloadTooLarge, "Remote backup exceeds 2 MiB limit.");
+            throw new SyncProviderException(
+                SyncProviderErrorCode.PayloadTooLarge,
+                "Remote backup exceeds 2 MiB limit."
+            );
         }
 
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellation).ConfigureAwait(false);
+        await using var stream = await response.Content
+            .ReadAsStreamAsync(cancellation)
+            .ConfigureAwait(false);
         using var ms = new MemoryStream();
         var buffer = new byte[16 * 1024];
         int read;
-        while ((read = await stream.ReadAsync(buffer, cancellation).ConfigureAwait(false)) > 0)
+
+        while (
+            (read = await stream
+                .ReadAsync(buffer, cancellation)
+                .ConfigureAwait(false))
+            > 0
+        )
         {
             if (ms.Length + read > SettingsBackupSerializer.MaxBackupBytes)
             {
-                throw new SyncProviderException(SyncProviderErrorCode.PayloadTooLarge, "Remote backup exceeds 2 MiB limit.");
+                throw new SyncProviderException(
+                    SyncProviderErrorCode.PayloadTooLarge,
+                    "Remote backup exceeds 2 MiB limit."
+                );
             }
 
             ms.Write(buffer, 0, read);
@@ -380,7 +443,9 @@ internal sealed class WebDavSyncProvider : ISettingsSyncProvider, IDisposable
     private static string ComputeSha256(string text)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        return Convert
+            .ToHexString(hash)
+            .ToLowerInvariant();
     }
 
     private static void ThrowForStatus(HttpStatusCode status)

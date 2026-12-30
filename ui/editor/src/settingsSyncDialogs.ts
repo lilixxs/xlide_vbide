@@ -160,9 +160,7 @@ export function openConnectionDialog(
       uiT("ui.vbide.settings.backup.connection.appPassword"),
       "password",
       "",
-      status.webdav.configured
-        ? uiT("ui.vbide.settings.backup.connection.savedPlaceholder")
-        : "",
+      status.webdav.configured ? uiT("ui.vbide.settings.backup.connection.savedPlaceholder") : "",
     );
 
     insecureRow = document.createElement("label");
@@ -188,9 +186,7 @@ export function openConnectionDialog(
       uiT("ui.vbide.settings.backup.connection.githubToken"),
       "password",
       "",
-      status.gist.configured
-        ? uiT("ui.vbide.settings.backup.connection.savedPlaceholder")
-        : "",
+      status.gist.configured ? uiT("ui.vbide.settings.backup.connection.savedPlaceholder") : "",
     );
     gistIdInput = addField(
       form,
@@ -242,7 +238,8 @@ export function openConnectionDialog(
 
   const setBusy = (nextBusy: boolean): void => {
     busy = nextBusy;
-    clearBtn.disabled = nextBusy || (isWebDav ? !status.webdav.configured : !status.gist.configured);
+    clearBtn.disabled =
+      nextBusy || (isWebDav ? !status.webdav.configured : !status.gist.configured);
     testBtn.disabled = nextBusy;
     saveBtn.disabled = nextBusy;
     closeBtn.disabled = nextBusy;
@@ -279,10 +276,7 @@ export function openConnectionDialog(
       )) as unknown as ConnectionTestReply;
 
       if (!reply.ok) {
-        showResult(
-          reply.message || uiT("ui.vbide.settings.backup.connection.failed"),
-          "error",
-        );
+        showResult(reply.message || uiT("ui.vbide.settings.backup.connection.failed"), "error");
         return;
       }
 
@@ -313,7 +307,9 @@ export function openConnectionDialog(
     void (async () => {
       setBusy(true);
       try {
-        const reply = (await client.request("clearConnection", { backend })) as unknown as SettingsSyncStatus;
+        const reply = (await client.request("clearConnection", {
+          backend,
+        })) as unknown as SettingsSyncStatus;
         if (reply.ok) {
           onUpdated(reply);
           dismiss();
@@ -458,8 +454,7 @@ export function openMergeCheckDialog(
   footer.append(statusEl, cancelBtn, applyBtn);
   card.append(head, diffHead, diffBox, presetsBar, itemsHost, errorBox, footer);
 
-  const unresolvedCount = (): number =>
-    diff.items.filter((item) => !choices.has(item.id)).length;
+  const unresolvedCount = (): number => diff.items.filter((item) => !choices.has(item.id)).length;
 
   const renderAll = (): void => {
     const unresolved = unresolvedCount();

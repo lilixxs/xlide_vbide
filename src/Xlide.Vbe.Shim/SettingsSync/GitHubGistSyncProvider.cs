@@ -19,9 +19,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
 {
     public const string BackupFileName = "xlide-settings.json";
     public const string DefaultApiBase = "https://api.github.com";
-
     private static readonly string[] ExcessiveScopes = ["repo", "delete_repo", "admin:org", "workflow", "user"];
-
     private readonly string _token;
     private readonly string _apiBase;
     private readonly HttpClient _http;
@@ -49,6 +47,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
             _http = httpClient;
             _ownsHttp = false;
         }
+
         else
         {
             _http = CreateHttpClient();
@@ -62,6 +61,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
     public async Task<ProviderTestResult> TestConnectionAsync(CancellationToken cancellation)
     {
         string? scopeWarning = null;
+
         using (var userReq = CreateRequest(HttpMethod.Get, $"{_apiBase}/user"))
         using (var userResp = await SendAsync(userReq, cancellation).ConfigureAwait(false))
         {
@@ -72,8 +72,10 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
 
             if (userResp.Headers.TryGetValues("X-OAuth-Scopes", out var scopeValues))
             {
-                var scopes = string.Join(',', scopeValues)
+                var scopes = string
+                    .Join(',', scopeValues)
                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
                 if (!scopes.Contains("gist", StringComparer.OrdinalIgnoreCase))
                 {
                     throw new SyncProviderException(
@@ -85,6 +87,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
                 var excessive = scopes
                     .Where(s => ExcessiveScopes.Contains(s, StringComparer.OrdinalIgnoreCase))
                     .ToArray();
+
                 if (excessive.Length > 0)
                 {
                     scopeWarning = $"Token has broader scopes than needed ({string.Join(", ", excessive)}).";
@@ -95,6 +98,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         if (!string.IsNullOrEmpty(_gistId))
         {
             var gist = await GetGistByIdAsync(_gistId, cancellation).ConfigureAwait(false);
+
             if (gist is null)
             {
                 throw new SyncProviderException(SyncProviderErrorCode.NotFound, "Configured Gist ID was not found.");
@@ -105,6 +109,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         }
 
         var discovered = await DiscoverSecretGistIdAsync(cancellation).ConfigureAwait(false);
+
         if (!string.IsNullOrEmpty(discovered))
         {
             _gistId = discovered;
@@ -118,6 +123,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         if (string.IsNullOrEmpty(_gistId))
         {
             var discovered = await DiscoverSecretGistIdAsync(cancellation).ConfigureAwait(false);
+
             if (string.IsNullOrEmpty(discovered))
             {
                 return new RemoteBackupReadResult(false, null, null, null, false, null);
@@ -127,6 +133,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         }
 
         var gist = await GetGistByIdAsync(_gistId, cancellation).ConfigureAwait(false);
+
         if (gist is null)
         {
             return new RemoteBackupReadResult(false, null, null, null, false, _gistId);
@@ -140,6 +147,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         }
 
         var content = file.Content ?? string.Empty;
+
         if (file.Truncated && !string.IsNullOrWhiteSpace(file.RawUrl))
         {
             content = await FetchRawGistFileAsync(file.RawUrl, cancellation).ConfigureAwait(false);
@@ -163,6 +171,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
     )
     {
         ArgumentNullException.ThrowIfNull(content);
+
         if (Encoding.UTF8.GetByteCount(content) > SettingsBackupSerializer.MaxBackupBytes)
         {
             throw new SyncProviderException(SyncProviderErrorCode.PayloadTooLarge, "Backup exceeds 2 MiB limit.");
@@ -171,6 +180,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         if (string.IsNullOrEmpty(_gistId))
         {
             var existingId = await DiscoverSecretGistIdAsync(cancellation).ConfigureAwait(false);
+
             if (!string.IsNullOrEmpty(existingId))
             {
                 throw new SyncProviderException(
@@ -182,10 +192,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
             var createBody = new GistCreateRequest(
                 Description: "XLIDE Settings Backup (Secret)",
                 Public: false,
-                Files: new Dictionary<string, GistFileWrite>(StringComparer.Ordinal)
-                {
-                    [BackupFileName] = new(content)
-                }
+                Files: new Dictionary<string, GistFileWrite>(StringComparer.Ordinal) { [BackupFileName] = new(content) }
             );
 
             using var createReq = CreateRequest(HttpMethod.Post, $"{_apiBase}/gists");
@@ -196,16 +203,20 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
             );
 
             using var createResp = await SendAsync(createReq, cancellation).ConfigureAwait(false);
+
             if (!createResp.IsSuccessStatusCode)
             {
                 ThrowForStatus(createResp.StatusCode);
             }
 
-            var createdRaw = await createResp.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false);
+            var createdRaw = await createResp.Content
+                .ReadAsStringAsync(cancellation)
+                .ConfigureAwait(false);
             var created = JsonSerializer.Deserialize(createdRaw, GistJsonContext.Default.GistResponse)
                 ?? throw new SyncProviderException(SyncProviderErrorCode.Unknown, "Empty response when creating Gist.");
             _gistId = created.Id;
         }
+
         else
         {
             var current = await GetGistByIdAsync(_gistId, cancellation).ConfigureAwait(false)
@@ -213,6 +224,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
             AssertSecretGist(current);
 
             var currentVersion = ExtractVersion(current);
+
             if (
                 expectedPrevious is { Exists: true }
                 && !string.IsNullOrEmpty(expectedPrevious.Version)
@@ -237,6 +249,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
             );
 
             using var patchResp = await SendAsync(patchReq, cancellation).ConfigureAwait(false);
+
             if (!patchResp.IsSuccessStatusCode)
             {
                 ThrowForStatus(patchResp.StatusCode);
@@ -246,6 +259,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         // Verify written content by reading back.
         var expectedHash = ComputeSha256(content);
         var verified = await ReadAsync(cancellation).ConfigureAwait(false);
+
         if (!verified.Exists || !string.Equals(verified.ContentSha256, expectedHash, StringComparison.Ordinal))
         {
             throw new SyncProviderException(SyncProviderErrorCode.Conflict, "Post-write Gist verification failed.");
@@ -257,12 +271,14 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
     public async Task DeleteAsync(RemoteBackupReadResult expectedPrevious, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(expectedPrevious);
+
         if (string.IsNullOrEmpty(_gistId))
         {
             return;
         }
 
         var current = await GetGistByIdAsync(_gistId, cancellation).ConfigureAwait(false);
+
         if (current is null)
         {
             return;
@@ -270,6 +286,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
 
         AssertSecretGist(current);
         var currentVersion = ExtractVersion(current);
+
         if (
             !string.IsNullOrEmpty(expectedPrevious.Version)
             && !string.Equals(expectedPrevious.Version, currentVersion, StringComparison.Ordinal)
@@ -279,23 +296,23 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         }
 
         var fileCount = current.Files?.Count ?? 0;
+
         if (fileCount <= 1)
         {
             using var delReq = CreateRequest(HttpMethod.Delete, $"{_apiBase}/gists/{Uri.EscapeDataString(_gistId)}");
             using var delResp = await SendAsync(delReq, cancellation).ConfigureAwait(false);
+
             if (delResp.StatusCode != HttpStatusCode.NotFound && !delResp.IsSuccessStatusCode)
             {
                 ThrowForStatus(delResp.StatusCode);
             }
         }
+
         else
         {
             // Preserve other files in a shared Secret Gist by removing only the XLIDE backup file.
             var patchBody = new GistPatchRequest(
-                Files: new Dictionary<string, GistFileWrite?>(StringComparer.Ordinal)
-                {
-                    [BackupFileName] = null
-                }
+                Files: new Dictionary<string, GistFileWrite?>(StringComparer.Ordinal) { [BackupFileName] = null }
             );
             using var patchReq = CreateRequest(HttpMethod.Patch, $"{_apiBase}/gists/{Uri.EscapeDataString(_gistId)}");
             patchReq.Content = new StringContent(
@@ -304,6 +321,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
                 "application/json"
             );
             using var patchResp = await SendAsync(patchReq, cancellation).ConfigureAwait(false);
+
             if (!patchResp.IsSuccessStatusCode)
             {
                 ThrowForStatus(patchResp.StatusCode);
@@ -323,6 +341,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
     {
         using var req = CreateRequest(HttpMethod.Get, $"{_apiBase}/gists/{Uri.EscapeDataString(gistId)}");
         using var resp = await SendAsync(req, cancellation).ConfigureAwait(false);
+
         if (resp.StatusCode == HttpStatusCode.NotFound)
         {
             return null;
@@ -333,7 +352,9 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
             ThrowForStatus(resp.StatusCode);
         }
 
-        var raw = await resp.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false);
+        var raw = await resp.Content
+            .ReadAsStringAsync(cancellation)
+            .ConfigureAwait(false);
         return JsonSerializer.Deserialize(raw, GistJsonContext.Default.GistResponse);
     }
 
@@ -342,13 +363,17 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         var matches = new List<string>();
         using var req = CreateRequest(HttpMethod.Get, $"{_apiBase}/gists?per_page=100");
         using var resp = await SendAsync(req, cancellation).ConfigureAwait(false);
+
         if (!resp.IsSuccessStatusCode)
         {
             ThrowForStatus(resp.StatusCode);
         }
 
-        var raw = await resp.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false);
+        var raw = await resp.Content
+            .ReadAsStringAsync(cancellation)
+            .ConfigureAwait(false);
         var list = JsonSerializer.Deserialize(raw, GistJsonContext.Default.ListGistResponse);
+
         if (list is null)
         {
             return null;
@@ -386,8 +411,12 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         }
 
         var isLoopback = uri.IsLoopback && _apiBase.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase);
-        if (!isLoopback && (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(uri.Host, "gist.githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
+
+        if (
+            !isLoopback
+            && (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(uri.Host, "gist.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+        )
         {
             throw new SyncProviderException(SyncProviderErrorCode.Forbidden, "Unexpected Gist raw_url host.");
         }
@@ -395,12 +424,15 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         // Never send the GitHub PAT to raw_url downloads.
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         using var resp = await SendAsync(req, cancellation).ConfigureAwait(false);
+
         if (!resp.IsSuccessStatusCode)
         {
             ThrowForStatus(resp.StatusCode);
         }
 
-        return await resp.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false);
+        return await resp.Content
+            .ReadAsStringAsync(cancellation)
+            .ConfigureAwait(false);
     }
 
     private static void AssertSecretGist(GistResponse gist)
@@ -445,6 +477,7 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
                 .ConfigureAwait(false);
 
             var status = (int)response.StatusCode;
+
             if (status is >= 300 and < 400)
             {
                 response.Dispose();
@@ -456,17 +489,26 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
 
             return response;
         }
+
         catch (SyncProviderException)
         {
             throw;
         }
+
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new SyncProviderException(SyncProviderErrorCode.Timeout, "GitHub API request timed out after 30 seconds.");
+            throw new SyncProviderException(
+                SyncProviderErrorCode.Timeout,
+                "GitHub API request timed out after 30 seconds."
+            );
         }
+
         catch (HttpRequestException ex)
         {
-            throw new SyncProviderException(SyncProviderErrorCode.NetworkError, $"GitHub network error: {ex.Message.Trim()}");
+            throw new SyncProviderException(
+                SyncProviderErrorCode.NetworkError,
+                $"GitHub network error: {ex.Message.Trim()}"
+            );
         }
     }
 
@@ -476,7 +518,6 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
         {
             return apiBaseOverride.TrimEnd('/');
         }
-
 #if DEBUG
         if (Environment.GetEnvironmentVariable("XLIDE_TEST_GITHUB_API_BASE") is { Length: > 0 } envBase)
         {
@@ -489,7 +530,9 @@ internal sealed class GitHubGistSyncProvider : ISettingsSyncProvider, IDisposabl
     private static string ComputeSha256(string text)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        return Convert
+            .ToHexString(hash)
+            .ToLowerInvariant();
     }
 
     private static void ThrowForStatus(HttpStatusCode status)
@@ -534,9 +577,7 @@ internal sealed record GistCreateRequest(
     [property: JsonPropertyName("files")] Dictionary<string, GistFileWrite> Files
 );
 
-internal sealed record GistPatchRequest(
-    [property: JsonPropertyName("files")] Dictionary<string, GistFileWrite?> Files
-);
+internal sealed record GistPatchRequest([property: JsonPropertyName("files")] Dictionary<string, GistFileWrite?> Files);
 
 internal sealed record GistFileResponse(
     [property: JsonPropertyName("content")] string? Content,

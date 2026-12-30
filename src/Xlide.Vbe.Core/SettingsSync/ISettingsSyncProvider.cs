@@ -25,11 +25,7 @@ public sealed record RemoteBackupReadResult(
 /// <summary>
 /// Result of writing the settings backup file to a cloud provider.
 /// </summary>
-public sealed record RemoteBackupWriteResult(
-    string? Version,
-    string ContentSha256,
-    string? Location = null
-);
+public sealed record RemoteBackupWriteResult(string? Version, string ContentSha256, string? Location = null);
 
 /// <summary>
 /// Structured error codes returned by cloud sync providers.

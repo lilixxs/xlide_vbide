@@ -11,22 +11,16 @@ public sealed record SettingsSyncScope
 {
     [JsonPropertyName("customThemes")]
     public bool CustomThemes { get; set; } = true;
-
     [JsonPropertyName("keybindings")]
     public bool Keybindings { get; set; } = true;
-
     [JsonPropertyName("toolbar")]
     public bool Toolbar { get; set; } = true;
-
     [JsonPropertyName("ruleOverrides")]
     public bool RuleOverrides { get; set; }
-
     [JsonPropertyName("snippets")]
     public bool Snippets { get; set; } = true;
-
     [JsonPropertyName("paneLayout")]
     public bool PaneLayout { get; set; }
-
     public static SettingsSyncScope Default => new();
 }
 
@@ -42,19 +36,14 @@ public sealed record SettingsBackupEnvelope
 
     [JsonPropertyName("format")]
     public string Format { get; set; } = ExpectedFormat;
-
     [JsonPropertyName("schemaVersion")]
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
-
     [JsonPropertyName("exportedAt")]
     public string ExportedAt { get; set; } = string.Empty;
-
     [JsonPropertyName("scope")]
     public SettingsSyncScope Scope { get; set; } = SettingsSyncScope.Default;
-
     [JsonPropertyName("settings")]
     public Dictionary<string, JsonElement> Settings { get; set; } = new(StringComparer.Ordinal);
-
     [JsonPropertyName("uiState")]
     public Dictionary<string, JsonElement> UiState { get; set; } = new(StringComparer.Ordinal);
 }
@@ -69,25 +58,18 @@ public sealed record EncryptedSyncEnvelope
 
     [JsonPropertyName("format")]
     public string Format { get; set; } = ExpectedFormat;
-
     [JsonPropertyName("version")]
     public int Version { get; set; } = CurrentVersion;
-
     [JsonPropertyName("kdf")]
     public string Kdf { get; set; } = "pbkdf2-sha256";
-
     [JsonPropertyName("iterations")]
     public int Iterations { get; set; } = 600_000;
-
     [JsonPropertyName("salt")]
     public string Salt { get; set; } = string.Empty;
-
     [JsonPropertyName("iv")]
     public string Iv { get; set; } = string.Empty;
-
     [JsonPropertyName("ciphertext")]
     public string Ciphertext { get; set; } = string.Empty;
-
     [JsonPropertyName("tag")]
     public string Tag { get; set; } = string.Empty;
 }
@@ -100,50 +82,36 @@ public sealed record WebDavBackendState
 {
     [JsonPropertyName("url")]
     public string Url { get; set; } = string.Empty;
-
     [JsonPropertyName("username")]
     public string Username { get; set; } = string.Empty;
-
     [JsonPropertyName("protectedPassword")]
     public string ProtectedPassword { get; set; } = string.Empty;
-
     [JsonPropertyName("allowInsecureHttp")]
     public bool AllowInsecureHttp { get; set; }
-
     [JsonPropertyName("connectionRevision")]
     public string ConnectionRevision { get; set; } = string.Empty;
-
     [JsonPropertyName("lastSyncedAt")]
     public string? LastSyncedAt { get; set; }
-
     [JsonPropertyName("lastRemoteVersion")]
     public string? LastRemoteVersion { get; set; }
-
     [JsonPropertyName("baselineJson")]
     public string? BaselineJson { get; set; }
-
     [JsonPropertyName("cloudExists")]
     public bool CloudExists { get; set; }
-
     [JsonPropertyName("status")]
     public string Status { get; set; } = "idle";
-
     [JsonPropertyName("lastError")]
     public string? LastError { get; set; }
-
     [JsonPropertyName("consecutiveFailures")]
     public int ConsecutiveFailures { get; set; }
-
     [JsonPropertyName("nextRetryAt")]
     public string? NextRetryAt { get; set; }
-
     [JsonPropertyName("remoteCommitPendingLocalSync")]
     public bool RemoteCommitPendingLocalSync { get; set; }
-
     public bool IsConfigured =>
         !string.IsNullOrWhiteSpace(Url)
-        && !string.IsNullOrWhiteSpace(Username)
-        && !string.IsNullOrWhiteSpace(ProtectedPassword);
+            && !string.IsNullOrWhiteSpace(Username)
+            && !string.IsNullOrWhiteSpace(ProtectedPassword);
 }
 
 /// <summary>
@@ -153,43 +121,30 @@ public sealed record GitHubGistBackendState
 {
     [JsonPropertyName("protectedToken")]
     public string ProtectedToken { get; set; } = string.Empty;
-
     [JsonPropertyName("gistId")]
     public string GistId { get; set; } = string.Empty;
-
     [JsonPropertyName("connectionRevision")]
     public string ConnectionRevision { get; set; } = string.Empty;
-
     [JsonPropertyName("lastSyncedAt")]
     public string? LastSyncedAt { get; set; }
-
     [JsonPropertyName("lastRemoteVersion")]
     public string? LastRemoteVersion { get; set; }
-
     [JsonPropertyName("baselineJson")]
     public string? BaselineJson { get; set; }
-
     [JsonPropertyName("cloudExists")]
     public bool CloudExists { get; set; }
-
     [JsonPropertyName("status")]
     public string Status { get; set; } = "idle";
-
     [JsonPropertyName("lastError")]
     public string? LastError { get; set; }
-
     [JsonPropertyName("scopeWarning")]
     public string? ScopeWarning { get; set; }
-
     [JsonPropertyName("consecutiveFailures")]
     public int ConsecutiveFailures { get; set; }
-
     [JsonPropertyName("nextRetryAt")]
     public string? NextRetryAt { get; set; }
-
     [JsonPropertyName("remoteCommitPendingLocalSync")]
     public bool RemoteCommitPendingLocalSync { get; set; }
-
     public bool IsConfigured => !string.IsNullOrWhiteSpace(ProtectedToken);
 }
 
@@ -203,25 +158,18 @@ public sealed record SettingsSyncDocument
 
     [JsonPropertyName("activeBackend")]
     public string ActiveBackend { get; set; } = BackendWebDav;
-
     [JsonPropertyName("scope")]
     public SettingsSyncScope Scope { get; set; } = SettingsSyncScope.Default;
-
     [JsonPropertyName("encryptionEnabled")]
     public bool EncryptionEnabled { get; set; }
-
     [JsonPropertyName("protectedPassphrase")]
     public string ProtectedPassphrase { get; set; } = string.Empty;
-
     [JsonPropertyName("autoSyncEnabled")]
     public bool AutoSyncEnabled { get; set; }
-
     [JsonPropertyName("autoSyncIntervalMinutes")]
     public int AutoSyncIntervalMinutes { get; set; } = 60;
-
     [JsonPropertyName("webdav")]
     public WebDavBackendState WebDav { get; set; } = new();
-
     [JsonPropertyName("gist")]
     public GitHubGistBackendState Gist { get; set; } = new();
 
@@ -251,6 +199,7 @@ public sealed record SettingsSyncDocument
             var parsed = JsonSerializer.Deserialize(raw, SettingsSyncJsonContext.Default.SettingsSyncDocument);
             return (parsed ?? new SettingsSyncDocument()).Normalized();
         }
+
         catch (JsonException)
         {
             return new SettingsSyncDocument();

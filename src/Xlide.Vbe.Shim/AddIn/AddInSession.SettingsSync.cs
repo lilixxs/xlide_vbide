@@ -28,6 +28,7 @@ internal sealed partial class AddInSession
             _settingsSyncState = SettingsSyncDocument.Parse(raw);
             _savedSettingsSyncJson = _settingsSyncState.ToJson();
         }
+
         catch (Exception ex)
         {
             Log.Error("settings-sync: failed to load settings-sync.json", ex);
@@ -47,6 +48,7 @@ internal sealed partial class AddInSession
             _settingsAutoSyncTimer?.Dispose();
             _settingsAutoSyncTimer = null;
         }
+
         catch
         {
             // Ignore timer disposal failures during shutdown.
@@ -58,6 +60,7 @@ internal sealed partial class AddInSession
             _settingsSyncCts?.Dispose();
             _settingsSyncCts = null;
         }
+
         catch
         {
             // Ignore cancellation failures during shutdown.
@@ -77,6 +80,7 @@ internal sealed partial class AddInSession
             _settingsSyncState = SettingsSyncDocument.Parse(merged);
             _savedSettingsSyncJson = _settingsSyncState.ToJson();
         }
+
         catch (Exception ex)
         {
             Log.Error("settings-sync: failed to persist settings-sync.json", ex);
@@ -105,6 +109,7 @@ internal sealed partial class AddInSession
     private async Task RunAutoSyncTimerTickAsync()
     {
         var token = _settingsSyncCts?.Token ?? CancellationToken.None;
+
         if (token.IsCancellationRequested)
         {
             return;
@@ -113,18 +118,17 @@ internal sealed partial class AddInSession
         try
         {
             var result = await ExecuteAutoSyncAsync(forced: false, token).ConfigureAwait(false);
+
             if (result is not null)
             {
                 _editorSurface?.RunOnHostThread(() =>
                 {
-                    var statusJson = JsonSerializer.Serialize(
-                        BuildSettingsSyncStatusReply(),
-                        SettingsSyncRpcJsonContext.Default.SettingsSyncStatusReply
-                    );
+                    var statusJson = JsonSerializer.Serialize(BuildSettingsSyncStatusReply(), SettingsSyncRpcJsonContext.Default.SettingsSyncStatusReply);
                     _editorSurface?.ShowSettingsSyncResult(0, statusJson);
                 });
             }
         }
+
         catch (Exception ex)
         {
             Log.Verbose($"settings-sync: auto-sync tick skipped ({ex.GetType().Name}: {ex.Message})");
@@ -139,7 +143,9 @@ internal sealed partial class AddInSession
         // Win32 file dialogs must run on the host thread, never inside WebMessageReceived re-entrancy.
         if (normalizedAction is "exportFile" or "importFile")
         {
-            _editorSurface?.RunOnHostThread(() => HandleLocalFileActionOnHostThread(requestId, normalizedAction, arguments));
+            _editorSurface?.RunOnHostThread(
+                () => HandleLocalFileActionOnHostThread(requestId, normalizedAction, arguments)
+            );
             return;
         }
 
@@ -147,19 +153,22 @@ internal sealed partial class AddInSession
         {
             var token = _settingsSyncCts?.Token ?? CancellationToken.None;
             string replyJson;
+
             try
             {
-                replyJson = await DispatchSettingsSyncAsync(normalizedAction, arguments, body, token)
-                    .ConfigureAwait(false);
+                replyJson = await DispatchSettingsSyncAsync(normalizedAction, arguments, body, token).ConfigureAwait(false);
             }
+
             catch (SettingsSyncCryptoException ex)
             {
                 replyJson = SerializeError(ex.ErrorCode.ToString(), ex.Message);
             }
+
             catch (SyncProviderException ex)
             {
                 replyJson = SerializeError(ex.Code.ToString(), ex.Message);
             }
+
             catch (Exception ex)
             {
                 Log.Error($"settings-sync: action '{normalizedAction}' failed", ex);
@@ -177,17 +186,20 @@ internal sealed partial class AddInSession
     )
     {
         string replyJson;
+
         try
         {
             if (action == "exportFile")
             {
                 replyJson = HandleExportFileOnHostThread(arguments);
             }
+
             else
             {
                 replyJson = HandleImportFileOnHostThread(arguments);
             }
         }
+
         catch (Exception ex)
         {
             Log.Error($"settings-sync: local file action '{action}' failed", ex);
@@ -269,6 +281,7 @@ internal sealed partial class AddInSession
         }
 
         var info = new FileInfo(sourcePath);
+
         if (!info.Exists)
         {
             return SerializeError("NotFound", "Selected backup file does not exist.");
@@ -292,7 +305,10 @@ internal sealed partial class AddInSession
         CancellationToken cancellation
     )
     {
-        await _settingsSyncGate.WaitAsync(cancellation).ConfigureAwait(false);
+        await _settingsSyncGate
+            .WaitAsync(cancellation)
+            .ConfigureAwait(false);
+
         try
         {
             return action switch
@@ -303,8 +319,12 @@ internal sealed partial class AddInSession
                 "setEncryption" => HandleSetEncryption(body),
                 "setAutoSync" => HandleSetAutoSync(body),
                 "importText" => HandleImportText(body),
-                "testConnection" => await HandleTestConnectionAsync(body, save: false, cancellation).ConfigureAwait(false),
-                "saveConnection" => await HandleTestConnectionAsync(body, save: true, cancellation).ConfigureAwait(false),
+                "testConnection" => await HandleTestConnectionAsync(body, save: false, cancellation).ConfigureAwait(
+                    false
+                ),
+                "saveConnection" => await HandleTestConnectionAsync(body, save: true, cancellation).ConfigureAwait(
+                    false
+                ),
                 "clearConnection" => HandleClearConnection(arguments),
                 "prepareSync" => await HandlePrepareSyncAsync(cancellation).ConfigureAwait(false),
                 "commitPreview" => await HandleCommitPreviewAsync(body, cancellation).ConfigureAwait(false),
@@ -314,6 +334,7 @@ internal sealed partial class AddInSession
                 _ => SerializeError("UnknownAction", $"Unknown settings sync action '{action}'.")
             };
         }
+
         finally
         {
             _settingsSyncGate.Release();
@@ -356,11 +377,13 @@ internal sealed partial class AddInSession
         }
 
         var protectedPass = _settingsSyncState.ProtectedPassphrase;
+
         if (!string.IsNullOrEmpty(req.Passphrase))
         {
             SettingsSyncCrypto.ValidatePassphrase(req.Passphrase);
             protectedPass = DpapiSecretProtector.Protect(req.Passphrase);
         }
+
         else if (string.IsNullOrEmpty(protectedPass))
         {
             throw new SettingsSyncCryptoException(
@@ -428,7 +451,9 @@ internal sealed partial class AddInSession
             }
 
             using var provider = new WebDavSyncProvider(url, username, password ?? string.Empty, req.AllowInsecureHttp);
-            var test = await provider.TestConnectionAsync(cancellation).ConfigureAwait(false);
+            var test = await provider
+                .TestConnectionAsync(cancellation)
+                .ConfigureAwait(false);
 
             if (save && test.Ok)
             {
@@ -438,7 +463,9 @@ internal sealed partial class AddInSession
                     Username = username,
                     ProtectedPassword = DpapiSecretProtector.Protect(password!),
                     AllowInsecureHttp = req.AllowInsecureHttp,
-                    ConnectionRevision = Guid.NewGuid().ToString("N"),
+                    ConnectionRevision = Guid
+                        .NewGuid()
+                        .ToString("N"),
                     Status = "idle",
                     LastError = null,
                     ConsecutiveFailures = 0,
@@ -460,6 +487,7 @@ internal sealed partial class AddInSession
                 SettingsSyncRpcJsonContext.Default.ConnectionTestReply
             );
         }
+
         else
         {
             var token = req.Token?.Trim() ?? string.Empty;
@@ -472,18 +500,20 @@ internal sealed partial class AddInSession
             }
 
             using var provider = new GitHubGistSyncProvider(token, gistId);
-            var test = await provider.TestConnectionAsync(cancellation).ConfigureAwait(false);
+            var test = await provider
+                .TestConnectionAsync(cancellation)
+                .ConfigureAwait(false);
 
             if (save && test.Ok)
             {
-                var resolvedGistId = !string.IsNullOrEmpty(gistId)
-                    ? gistId
-                    : (test.DiscoveredLocation ?? string.Empty);
+                var resolvedGistId = !string.IsNullOrEmpty(gistId) ? gistId : (test.DiscoveredLocation ?? string.Empty);
                 var updated = existing with
                 {
                     ProtectedToken = DpapiSecretProtector.Protect(token),
                     GistId = resolvedGistId,
-                    ConnectionRevision = Guid.NewGuid().ToString("N"),
+                    ConnectionRevision = Guid
+                        .NewGuid()
+                        .ToString("N"),
                     Status = "idle",
                     LastError = null,
                     ScopeWarning = test.ScopeWarning,
@@ -519,6 +549,7 @@ internal sealed partial class AddInSession
         {
             _settingsSyncState = _settingsSyncState with { WebDav = new WebDavBackendState() };
         }
+
         else
         {
             _settingsSyncState = _settingsSyncState with { Gist = new GitHubGistBackendState() };
@@ -538,6 +569,7 @@ internal sealed partial class AddInSession
         var baseline = LoadActiveBaseline();
 
         using var providerHandle = CreateActiveProvider();
+
         try
         {
             var preview = await _settingsSyncOrchestrator
@@ -553,11 +585,13 @@ internal sealed partial class AddInSession
 
             return SerializePreview(preview);
         }
+
         catch (SettingsSyncCryptoException ex)
         {
             RecordActiveBackendStatus("passphrase-locked", ex.Message);
             throw;
         }
+
         catch (Exception ex)
         {
             RecordActiveBackendStatus("error", ex.Message);
@@ -576,6 +610,7 @@ internal sealed partial class AddInSession
             : null;
 
         ProviderLease? providerLease = null;
+
         if (req.SourceKind == "cloud")
         {
             providerLease = CreateActiveProvider();
@@ -610,30 +645,39 @@ internal sealed partial class AddInSession
                         WebDav = _settingsSyncState.WebDav with
                         {
                             LastSyncedAt = now,
-                            LastRemoteVersion = result.WriteResult?.Version ?? _settingsSyncState.WebDav.LastRemoteVersion,
+                            LastRemoteVersion = result.WriteResult?.Version
+                                ?? _settingsSyncState.WebDav.LastRemoteVersion,
                             BaselineJson = baselineJson,
                             CloudExists = true,
                             Status = result.RemoteCommitPendingLocalSync ? "error" : "synced",
-                            LastError = result.RemoteCommitPendingLocalSync ? "Remote updated, but local apply failed." : null,
+                            LastError = result.RemoteCommitPendingLocalSync
+                                ? "Remote updated, but local apply failed."
+                                : null,
                             ConsecutiveFailures = 0,
                             NextRetryAt = null,
                             RemoteCommitPendingLocalSync = result.RemoteCommitPendingLocalSync
                         }
                     };
                 }
+
                 else
                 {
                     _settingsSyncState = _settingsSyncState with
                     {
                         Gist = _settingsSyncState.Gist with
                         {
-                            GistId = !string.IsNullOrEmpty(discoveredGistId) ? discoveredGistId : _settingsSyncState.Gist.GistId,
+                            GistId = !string.IsNullOrEmpty(discoveredGistId)
+                                ? discoveredGistId
+                                : _settingsSyncState.Gist.GistId,
                             LastSyncedAt = now,
-                            LastRemoteVersion = result.WriteResult?.Version ?? _settingsSyncState.Gist.LastRemoteVersion,
+                            LastRemoteVersion = result.WriteResult?.Version
+                                ?? _settingsSyncState.Gist.LastRemoteVersion,
                             BaselineJson = baselineJson,
                             CloudExists = true,
                             Status = result.RemoteCommitPendingLocalSync ? "error" : "synced",
-                            LastError = result.RemoteCommitPendingLocalSync ? "Remote updated, but local apply failed." : null,
+                            LastError = result.RemoteCommitPendingLocalSync
+                                ? "Remote updated, but local apply failed."
+                                : null,
                             ConsecutiveFailures = 0,
                             NextRetryAt = null,
                             RemoteCommitPendingLocalSync = result.RemoteCommitPendingLocalSync
@@ -690,6 +734,7 @@ internal sealed partial class AddInSession
                 }
             };
         }
+
         else
         {
             _settingsSyncState = _settingsSyncState with
@@ -731,22 +776,30 @@ internal sealed partial class AddInSession
     {
         var isWebDav = _settingsSyncState.ActiveBackend == SettingsSyncDocument.BackendWebDav;
         var configured = isWebDav ? _settingsSyncState.WebDav.IsConfigured : _settingsSyncState.Gist.IsConfigured;
+
         if (!configured)
         {
             return null;
         }
 
         var currentStatus = isWebDav ? _settingsSyncState.WebDav.Status : _settingsSyncState.Gist.Status;
+
         if (!forced && currentStatus is "conflict" or "passphrase-locked")
         {
             return null;
         }
 
         var nextRetry = isWebDav ? _settingsSyncState.WebDav.NextRetryAt : _settingsSyncState.Gist.NextRetryAt;
+
         if (
             !forced
             && !string.IsNullOrEmpty(nextRetry)
-            && DateTimeOffset.TryParse(nextRetry, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var retryAt)
+            && DateTimeOffset.TryParse(
+                nextRetry,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind,
+                out var retryAt
+            )
             && DateTimeOffset.UtcNow < retryAt
         )
         {
@@ -758,7 +811,9 @@ internal sealed partial class AddInSession
             ? DpapiSecretProtector.Unprotect(_settingsSyncState.ProtectedPassphrase)
             : null;
         var baseline = LoadActiveBaseline();
-        var prevFailures = isWebDav ? _settingsSyncState.WebDav.ConsecutiveFailures : _settingsSyncState.Gist.ConsecutiveFailures;
+        var prevFailures = isWebDav
+            ? _settingsSyncState.WebDav.ConsecutiveFailures
+            : _settingsSyncState.Gist.ConsecutiveFailures;
 
         using var lease = CreateActiveProvider();
         var run = await _settingsSyncOrchestrator
@@ -777,6 +832,7 @@ internal sealed partial class AddInSession
             .ConfigureAwait(false);
 
         var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+
         if (isWebDav)
         {
             _settingsSyncState = _settingsSyncState with
@@ -795,6 +851,7 @@ internal sealed partial class AddInSession
                 }
             };
         }
+
         else
         {
             var discoveredGistId = lease.Provider is GitHubGistSyncProvider gp ? gp.ActiveGistId : null;
@@ -802,7 +859,9 @@ internal sealed partial class AddInSession
             {
                 Gist = _settingsSyncState.Gist with
                 {
-                    GistId = !string.IsNullOrEmpty(discoveredGistId) ? discoveredGistId : _settingsSyncState.Gist.GistId,
+                    GistId = !string.IsNullOrEmpty(discoveredGistId)
+                        ? discoveredGistId
+                        : _settingsSyncState.Gist.GistId,
                     Status = run.Status,
                     LastError = run.Message,
                     LastSyncedAt = run.Status == "synced" ? now : _settingsSyncState.Gist.LastSyncedAt,
@@ -839,6 +898,7 @@ internal sealed partial class AddInSession
                 OnSettingsChanged(updatedSettings);
 
                 var uiUpdates = new Dictionary<string, string>(StringComparer.Ordinal);
+
                 if (snapshot.UiState.TryGetValue(SettingsBackupSerializer.UiKeySnippets, out var snippets))
                 {
                     var raw = snippets.GetRawText();
@@ -858,10 +918,12 @@ internal sealed partial class AddInSession
                     _editorSurface?.ShowUiState(uiUpdates, preferShared: true);
                 }
             }
+
             catch (Exception ex)
             {
                 failure = ex;
             }
+
             finally
             {
                 done.Set();
@@ -872,6 +934,7 @@ internal sealed partial class AddInSession
         {
             Apply();
         }
+
         else
         {
             done.Wait(TimeSpan.FromSeconds(10));
@@ -898,6 +961,7 @@ internal sealed partial class AddInSession
         {
             return SettingsBackupSerializer.ParseAndValidate(raw, _settingsSyncState.Scope);
         }
+
         catch
         {
             return null;
@@ -910,14 +974,23 @@ internal sealed partial class AddInSession
         {
             _settingsSyncState = _settingsSyncState with
             {
-                WebDav = _settingsSyncState.WebDav with { Status = status, LastError = error }
+                WebDav = _settingsSyncState.WebDav with
+                {
+                    Status = status,
+                    LastError = error
+                }
             };
         }
+
         else
         {
             _settingsSyncState = _settingsSyncState with
             {
-                Gist = _settingsSyncState.Gist with { Status = status, LastError = error }
+                Gist = _settingsSyncState.Gist with
+                {
+                    Status = status,
+                    LastError = error
+                }
             };
         }
 
@@ -930,14 +1003,23 @@ internal sealed partial class AddInSession
         {
             _settingsSyncState = _settingsSyncState with
             {
-                WebDav = _settingsSyncState.WebDav with { Status = "idle", LastError = null }
+                WebDav = _settingsSyncState.WebDav with
+                {
+                    Status = "idle",
+                    LastError = null
+                }
             };
         }
+
         else
         {
             _settingsSyncState = _settingsSyncState with
             {
-                Gist = _settingsSyncState.Gist with { Status = "idle", LastError = null }
+                Gist = _settingsSyncState.Gist with
+                {
+                    Status = "idle",
+                    LastError = null
+                }
             };
         }
     }
@@ -947,21 +1029,30 @@ internal sealed partial class AddInSession
         if (_settingsSyncState.ActiveBackend == SettingsSyncDocument.BackendWebDav)
         {
             var cfg = _settingsSyncState.WebDav;
+
             if (!cfg.IsConfigured)
             {
-                throw new SyncProviderException(SyncProviderErrorCode.NotConfigured, "WebDAV connection is not configured.");
+                throw new SyncProviderException(
+                    SyncProviderErrorCode.NotConfigured,
+                    "WebDAV connection is not configured."
+                );
             }
 
             var password = DpapiSecretProtector.Unprotect(cfg.ProtectedPassword);
             var provider = new WebDavSyncProvider(cfg.Url, cfg.Username, password, cfg.AllowInsecureHttp);
             return new ProviderLease(provider, provider);
         }
+
         else
         {
             var cfg = _settingsSyncState.Gist;
+
             if (!cfg.IsConfigured)
             {
-                throw new SyncProviderException(SyncProviderErrorCode.NotConfigured, "GitHub Gist connection is not configured.");
+                throw new SyncProviderException(
+                    SyncProviderErrorCode.NotConfigured,
+                    "GitHub Gist connection is not configured."
+                );
             }
 
             var token = DpapiSecretProtector.Unprotect(cfg.ProtectedToken);
@@ -1034,6 +1125,7 @@ internal sealed partial class AddInSession
     private sealed class ProviderLease(ISettingsSyncProvider provider, IDisposable disposable) : IDisposable
     {
         public ISettingsSyncProvider Provider { get; } = provider;
+
         public void Dispose() => disposable.Dispose();
     }
 }
@@ -1140,9 +1232,7 @@ internal sealed record CommitPreviewReply(
     [property: JsonPropertyName("status")] SettingsSyncStatusReply Status
 );
 
-internal sealed record DeleteCloudRequest(
-    [property: JsonPropertyName("phrase")] string? Phrase
-);
+internal sealed record DeleteCloudRequest([property: JsonPropertyName("phrase")] string? Phrase);
 
 internal sealed record AutoSyncReply(
     [property: JsonPropertyName("ok")] bool Ok,

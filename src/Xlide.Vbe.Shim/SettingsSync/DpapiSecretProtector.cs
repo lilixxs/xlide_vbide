@@ -63,7 +63,17 @@ internal static class DpapiSecretProtector
 
         try
         {
-            if (!CryptProtectData(ref inBlob, "xlide_vbide", ref entropyBlob, 0, 0, CryptProtectUiForbidden, out outBlob))
+            if (
+                !CryptProtectData(
+                    ref inBlob,
+                    "xlide_vbide",
+                    ref entropyBlob,
+                    0,
+                    0,
+                    CryptProtectUiForbidden,
+                    out outBlob
+                )
+            )
             {
                 throw new InvalidOperationException(
                     $"Windows DPAPI CryptProtectData failed with error {Marshal.GetLastWin32Error()}."
@@ -74,11 +84,13 @@ internal static class DpapiSecretProtector
             Marshal.Copy(outBlob.pbData, protectedBytes, 0, outBlob.cbData);
             return Convert.ToBase64String(protectedBytes);
         }
+
         finally
         {
             Array.Clear(plainBytes);
             FreeHGlobalBlob(ref inBlob);
             FreeHGlobalBlob(ref entropyBlob);
+
             if (outBlob.pbData != 0)
             {
                 _ = LocalFree(outBlob.pbData);
@@ -94,10 +106,12 @@ internal static class DpapiSecretProtector
         }
 
         byte[] protectedBytes;
+
         try
         {
             protectedBytes = Convert.FromBase64String(protectedBase64);
         }
+
         catch (FormatException)
         {
             return string.Empty;
@@ -116,19 +130,23 @@ internal static class DpapiSecretProtector
 
             var plainBytes = new byte[outBlob.cbData];
             Marshal.Copy(outBlob.pbData, plainBytes, 0, outBlob.cbData);
+
             try
             {
                 return Encoding.UTF8.GetString(plainBytes);
             }
+
             finally
             {
                 Array.Clear(plainBytes);
             }
         }
+
         finally
         {
             FreeHGlobalBlob(ref inBlob);
             FreeHGlobalBlob(ref entropyBlob);
+
             if (outBlob.pbData != 0)
             {
                 _ = LocalFree(outBlob.pbData);
@@ -140,7 +158,11 @@ internal static class DpapiSecretProtector
     {
         var ptr = Marshal.AllocHGlobal(bytes.Length);
         Marshal.Copy(bytes, 0, ptr, bytes.Length);
-        return new DataBlob { cbData = bytes.Length, pbData = ptr };
+        return new DataBlob
+        {
+            cbData = bytes.Length,
+            pbData = ptr
+        };
     }
 
     private static void FreeHGlobalBlob(ref DataBlob blob)

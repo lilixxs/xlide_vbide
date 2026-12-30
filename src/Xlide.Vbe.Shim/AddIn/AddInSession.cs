@@ -2009,6 +2009,7 @@ internal sealed partial class AddInSession : IDisposable
     public void Dispose()
     {
         DisposeSettingsSync();
+
         try
         {
             Stop();

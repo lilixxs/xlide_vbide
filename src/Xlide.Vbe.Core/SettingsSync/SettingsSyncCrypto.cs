@@ -19,8 +19,7 @@ public enum SettingsSyncCryptoError
 /// <summary>
 /// Exception thrown when encrypting or decrypting a cloud settings backup fails.
 /// </summary>
-public sealed class SettingsSyncCryptoException(SettingsSyncCryptoError errorCode, string message)
-    : Exception(message)
+public sealed class SettingsSyncCryptoException(SettingsSyncCryptoError errorCode, string message) : Exception(message)
 {
     public SettingsSyncCryptoError ErrorCode { get; } = errorCode;
 }
@@ -54,6 +53,7 @@ public static class SettingsSyncCrypto
                 && format.ValueKind == JsonValueKind.String
                 && string.Equals(format.GetString(), EncryptedSyncEnvelope.ExpectedFormat, StringComparison.Ordinal);
         }
+
         catch (JsonException)
         {
             return false;
@@ -63,6 +63,7 @@ public static class SettingsSyncCrypto
     public static void ValidatePassphrase(string? passphrase)
     {
         var trimmed = passphrase?.Trim() ?? string.Empty;
+
         if (trimmed.Length < MinPassphraseLength)
         {
             throw new SettingsSyncCryptoException(
@@ -92,11 +93,13 @@ public static class SettingsSyncCrypto
         var tag = new byte[TagBytes];
 
         var key = DeriveKey(passphrase, salt, Iterations);
+
         try
         {
             using var aes = new AesGcm(key, TagBytes);
             aes.Encrypt(nonce, plaintext, ciphertext, tag, AssociatedData);
         }
+
         finally
         {
             CryptographicOperations.ZeroMemory(key);
@@ -128,10 +131,12 @@ public static class SettingsSyncCrypto
         }
 
         EncryptedSyncEnvelope? envelope;
+
         try
         {
             envelope = JsonSerializer.Deserialize(envelopeJson, SettingsSyncJsonContext.Default.EncryptedSyncEnvelope);
         }
+
         catch (JsonException)
         {
             throw new SettingsSyncCryptoException(
@@ -142,7 +147,7 @@ public static class SettingsSyncCrypto
 
         if (
             envelope is null
-            || !string.Equals(envelope.Format, EncryptedSyncEnvelope.ExpectedFormat, StringComparison.Ordinal)
+                || !string.Equals(envelope.Format, EncryptedSyncEnvelope.ExpectedFormat, StringComparison.Ordinal)
         )
         {
             throw new SettingsSyncCryptoException(
@@ -175,6 +180,7 @@ public static class SettingsSyncCrypto
         byte[] nonce;
         byte[] ciphertext;
         byte[] tag;
+
         try
         {
             salt = Convert.FromBase64String(envelope.Salt);
@@ -182,6 +188,7 @@ public static class SettingsSyncCrypto
             ciphertext = Convert.FromBase64String(envelope.Ciphertext);
             tag = Convert.FromBase64String(envelope.Tag);
         }
+
         catch (FormatException)
         {
             throw new SettingsSyncCryptoException(
@@ -200,11 +207,13 @@ public static class SettingsSyncCrypto
 
         var plaintext = new byte[ciphertext.Length];
         var key = DeriveKey(passphrase, salt, envelope.Iterations);
+
         try
         {
             using var aes = new AesGcm(key, TagBytes);
             aes.Decrypt(nonce, ciphertext, tag, plaintext, AssociatedData);
         }
+
         catch (AuthenticationTagMismatchException)
         {
             throw new SettingsSyncCryptoException(
@@ -212,6 +221,7 @@ public static class SettingsSyncCrypto
                 "Incorrect passphrase or tampered backup."
             );
         }
+
         catch (CryptographicException)
         {
             throw new SettingsSyncCryptoException(
@@ -219,6 +229,7 @@ public static class SettingsSyncCrypto
                 "Incorrect passphrase or tampered backup."
             );
         }
+
         finally
         {
             CryptographicOperations.ZeroMemory(key);

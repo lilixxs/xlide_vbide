@@ -94,10 +94,18 @@ export function createSettingsBackupSyncPanel(client: SettingsSyncClient): Backu
 
   const scopeDefs: { key: keyof SettingsSyncScope | "core"; labelKey: string; code: string }[] = [
     { key: "core", labelKey: "ui.vbide.settings.backup.scope.core", code: "" },
-    { key: "customThemes", labelKey: "ui.vbide.settings.backup.scope.themes", code: "customThemes" },
+    {
+      key: "customThemes",
+      labelKey: "ui.vbide.settings.backup.scope.themes",
+      code: "customThemes",
+    },
     { key: "keybindings", labelKey: "ui.vbide.settings.backup.scope.keys", code: "keybindings" },
     { key: "toolbar", labelKey: "ui.vbide.settings.backup.scope.toolbar", code: "toolbar" },
-    { key: "ruleOverrides", labelKey: "ui.vbide.settings.backup.scope.rules", code: "ruleOverrides" },
+    {
+      key: "ruleOverrides",
+      labelKey: "ui.vbide.settings.backup.scope.rules",
+      code: "ruleOverrides",
+    },
     { key: "snippets", labelKey: "ui.vbide.settings.backup.scope.snippets", code: "snippets" },
     { key: "paneLayout", labelKey: "ui.vbide.settings.backup.scope.layout", code: "paneLayout" },
   ];
@@ -357,8 +365,7 @@ export function createSettingsBackupSyncPanel(client: SettingsSyncClient): Backu
         } else {
           localResult.hidden = false;
           localResult.dataset.tone = "error";
-          localResult.textContent =
-            reply.message || uiT("ui.vbide.settings.backup.local.invalid");
+          localResult.textContent = reply.message || uiT("ui.vbide.settings.backup.local.invalid");
         }
         return;
       }
@@ -410,11 +417,10 @@ export function createSettingsBackupSyncPanel(client: SettingsSyncClient): Backu
     let metaLine = uiT("ui.vbide.settings.backup.cloud.notConfigured");
 
     if (busy) {
-      tone = "muted";
       chipText = uiT("ui.vbide.settings.backup.cloud.syncing");
       statusLine = `${backendLabel} · ${chipText}`;
     } else if (!activeInfo.configured) {
-      tone = "muted";
+      // Keep default muted tone and not-connected status.
     } else if (activeInfo.status === "passphrase-locked") {
       tone = "error";
       chipText = uiT("ui.vbide.settings.backup.cloud.passwordWrong");

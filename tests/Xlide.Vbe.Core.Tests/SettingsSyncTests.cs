@@ -24,7 +24,12 @@ public sealed class SettingsSyncTests
             },
             CustomThemes = new Dictionary<string, CustomThemeDefinition>(StringComparer.Ordinal)
             {
-                ["nord"] = new CustomThemeDefinition { Name = "Nord", Base = "dark", Accent = "#88c0d0" }
+                ["nord"] = new CustomThemeDefinition
+                {
+                    Name = "Nord",
+                    Base = "dark",
+                    Accent = "#88c0d0"
+                }
             },
             AnalysisRuleSeverityOverrides = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -104,8 +109,14 @@ public sealed class SettingsSyncTests
     public void ParseAndValidateRejectsOversizedOrInvalidFormat()
     {
         Assert.Throws<FormatException>(() => SettingsBackupSerializer.ParseAndValidate("not json"));
-        Assert.Throws<FormatException>(() => SettingsBackupSerializer.ParseAndValidate("""{"format":"other","schemaVersion":1,"settings":{}}"""));
-        Assert.Throws<FormatException>(() => SettingsBackupSerializer.ParseAndValidate("""{"format":"xlide-settings-backup","schemaVersion":99,"settings":{}}"""));
+        Assert.Throws<FormatException>(
+            () => SettingsBackupSerializer.ParseAndValidate("""{"format":"other","schemaVersion":1,"settings":{}}""")
+        );
+        Assert.Throws<FormatException>(
+            () => SettingsBackupSerializer.ParseAndValidate(
+                """{"format":"xlide-settings-backup","schemaVersion":99,"settings":{}}"""
+            )
+        );
 
         var oversized = new string('a', SettingsBackupSerializer.MaxBackupBytes + 16);
         Assert.Throws<FormatException>(() => SettingsBackupSerializer.ParseAndValidate(oversized));
@@ -123,7 +134,9 @@ public sealed class SettingsSyncTests
         var decrypted = SettingsSyncCrypto.Decrypt(encrypted, "strong-pass-123");
         Assert.Equal(plaintext, decrypted);
 
-        var wrongEx = Assert.Throws<SettingsSyncCryptoException>(() => SettingsSyncCrypto.Decrypt(encrypted, "wrong-pass-456"));
+        var wrongEx = Assert.Throws<SettingsSyncCryptoException>(
+            () => SettingsSyncCrypto.Decrypt(encrypted, "wrong-pass-456")
+        );
         Assert.Equal(SettingsSyncCryptoError.InvalidPassphrase, wrongEx.ErrorCode);
 
         var missingEx = Assert.Throws<SettingsSyncCryptoException>(() => SettingsSyncCrypto.Decrypt(encrypted, ""));
@@ -140,26 +153,49 @@ public sealed class SettingsSyncTests
             env with { Ciphertext = Convert.ToBase64String(ctBytes) },
             SettingsSyncJsonContext.Default.EncryptedSyncEnvelope
         );
-        var tamperEx = Assert.Throws<SettingsSyncCryptoException>(() => SettingsSyncCrypto.Decrypt(tampered, "strong-pass-123"));
+        var tamperEx = Assert.Throws<SettingsSyncCryptoException>(
+            () => SettingsSyncCrypto.Decrypt(tampered, "strong-pass-123")
+        );
         Assert.Equal(SettingsSyncCryptoError.InvalidPassphrase, tamperEx.ErrorCode);
     }
 
     [Fact]
     public void ThreeWayMergeDetectsConflictAndAutoResolvesSingleSideChanges()
     {
-        var scope = new SettingsSyncScope { CustomThemes = true, Keybindings = true, Snippets = true, PaneLayout = true };
+        var scope = new SettingsSyncScope
+        {
+            CustomThemes = true,
+            Keybindings = true,
+            Snippets = true,
+            PaneLayout = true
+        };
         var baseline = SettingsBackupSerializer.CreateSnapshot(
-            new ProductSettings { FormatIndentSize = 4, Minimap = true, VimMode = false },
+            new ProductSettings
+            {
+                FormatIndentSize = 4,
+                Minimap = true,
+                VimMode = false
+            },
             null,
             scope
         );
         var local = SettingsBackupSerializer.CreateSnapshot(
-            new ProductSettings { FormatIndentSize = 2, Minimap = true, VimMode = true },
+            new ProductSettings
+            {
+                FormatIndentSize = 2,
+                Minimap = true,
+                VimMode = true
+            },
             null,
             scope
         );
         var remote = SettingsBackupSerializer.CreateSnapshot(
-            new ProductSettings { FormatIndentSize = 8, Minimap = false, VimMode = false },
+            new ProductSettings
+            {
+                FormatIndentSize = 8,
+                Minimap = false,
+                VimMode = false
+            },
             null,
             scope
         );
@@ -185,7 +221,9 @@ public sealed class SettingsSyncTests
             ["editor.minimap"] = "cloud",
             ["editor.vimMode"] = "local"
         };
-        Assert.Throws<InvalidOperationException>(() => SettingsThreeWayMerge.Resolve(local, remote, diff, incompleteChoices));
+        Assert.Throws<InvalidOperationException>(
+            () => SettingsThreeWayMerge.Resolve(local, remote, diff, incompleteChoices)
+        );
 
         // Completing conflict succeeds and merges both sides
         incompleteChoices["format.indentSize"] = "cloud";
@@ -209,13 +247,20 @@ public sealed class SettingsSyncTests
         var remote = SettingsBackupSerializer.CreateSnapshot(new ProductSettings { VimMode = true }, null, scope);
         provider.Seed(SettingsBackupSerializer.SerializeEnvelope(remote), "v1");
 
-        var preview = await orchestrator.PrepareCloudSyncAsync(provider, local, local, false, null, CancellationToken.None);
+        var preview = await orchestrator.PrepareCloudSyncAsync(
+            provider,
+            local,
+            local,
+            false,
+            null,
+            CancellationToken.None
+        );
         Assert.Equal(0, preview.Diff.ConflictCount);
 
         // Advance past 10-minute lifetime -> must reject
         now = now.AddMinutes(11);
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            orchestrator.CommitPreviewAsync(
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => orchestrator.CommitPreviewAsync(
                 preview.PreviewId,
                 "cloud",
                 new Dictionary<string, string>(StringComparer.Ordinal),
@@ -229,7 +274,14 @@ public sealed class SettingsSyncTests
         );
 
         // Fresh preview with matching fingerprint succeeds
-        var preview2 = await orchestrator.PrepareCloudSyncAsync(provider, local, local, false, null, CancellationToken.None);
+        var preview2 = await orchestrator.PrepareCloudSyncAsync(
+            provider,
+            local,
+            local,
+            false,
+            null,
+            CancellationToken.None
+        );
         SettingsBackupEnvelope? applied = null;
         var commit = await orchestrator.CommitPreviewAsync(
             preview2.PreviewId,
@@ -247,8 +299,8 @@ public sealed class SettingsSyncTests
         Assert.NotNull(applied);
 
         // Delete requires exact DELETE phrase
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            SettingsSyncOrchestrator.DeleteRemoteBackupAsync(provider, "delete", CancellationToken.None)
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => SettingsSyncOrchestrator.DeleteRemoteBackupAsync(provider, "delete", CancellationToken.None)
         );
         await SettingsSyncOrchestrator.DeleteRemoteBackupAsync(provider, "DELETE", CancellationToken.None);
         Assert.False(provider.Exists);
@@ -262,7 +314,11 @@ public sealed class SettingsSyncTests
         var provider = new FakeSyncProvider();
         var scope = SettingsSyncScope.Default;
 
-        var baseline = SettingsBackupSerializer.CreateSnapshot(new ProductSettings { FormatIndentSize = 4 }, null, scope);
+        var baseline = SettingsBackupSerializer.CreateSnapshot(
+            new ProductSettings { FormatIndentSize = 4 },
+            null,
+            scope
+        );
         var local = SettingsBackupSerializer.CreateSnapshot(new ProductSettings { FormatIndentSize = 2 }, null, scope);
         var remote = SettingsBackupSerializer.CreateSnapshot(new ProductSettings { FormatIndentSize = 8 }, null, scope);
         provider.Seed(SettingsBackupSerializer.SerializeEnvelope(remote), "v1");
@@ -303,6 +359,7 @@ public sealed class SettingsSyncTests
     {
         private string? _content;
         private string? _version;
+
         public bool FailReads { get; set; }
         public bool Exists => _content is not null;
         public string ProviderId => "webdav";
@@ -341,7 +398,10 @@ public sealed class SettingsSyncTests
         )
         {
             _content = content;
-            _version = "v" + Guid.NewGuid().ToString("N")[..6];
+            _version = "v"
+                + Guid
+                    .NewGuid()
+                    .ToString("N")[..6];
             return Task.FromResult(new RemoteBackupWriteResult(_version, "hash-" + content.Length));
         }
 

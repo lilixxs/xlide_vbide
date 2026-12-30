@@ -32,12 +32,7 @@ public sealed record CommitSyncResult(
 /// <summary>
 /// Outcome of a single background automatic sync cycle.
 /// </summary>
-public sealed record AutoSyncRunResult(
-    string Status,
-    string? Message,
-    bool Changed,
-    DateTimeOffset? NextRetryAt
-);
+public sealed record AutoSyncRunResult(string Status, string? Message, bool Changed, DateTimeOffset? NextRetryAt);
 
 /// <summary>
 /// Coordinates two-step preview/commit transactions, conflict gating, delete phrase checks,
@@ -48,7 +43,6 @@ public sealed class SettingsSyncOrchestrator
     public const string DeleteConfirmationPhrase = "DELETE";
     public static readonly TimeSpan PreviewLifetime = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromHours(24);
-
     private readonly object _gate = new();
     private readonly Func<DateTimeOffset> _clock;
     private PendingSyncPreview? _pending;
@@ -56,17 +50,16 @@ public sealed class SettingsSyncOrchestrator
     public SettingsSyncOrchestrator(Func<DateTimeOffset>? clock = null) =>
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
 
-    public PendingSyncPreview PrepareLocalImport(
-        SettingsBackupEnvelope localSnapshot,
-        string incomingRawJson
-    )
+    public PendingSyncPreview PrepareLocalImport(SettingsBackupEnvelope localSnapshot, string incomingRawJson)
     {
         ArgumentNullException.ThrowIfNull(localSnapshot);
         var incoming = SettingsBackupSerializer.ParseAndValidate(incomingRawJson, localSnapshot.Scope);
         var diff = SettingsThreeWayMerge.BuildDiff(localSnapshot, incoming, baseline: null);
 
         var preview = new PendingSyncPreview(
-            PreviewId: Guid.NewGuid().ToString("N"),
+            PreviewId: Guid
+                .NewGuid()
+                .ToString("N"),
             SourceKind: "local",
             ProviderId: null,
             ExpiresAt: _clock().Add(PreviewLifetime),
@@ -103,18 +96,18 @@ public sealed class SettingsSyncOrchestrator
             SettingsSyncCrypto.ValidatePassphrase(passphrase);
         }
 
-        var remoteMeta = await provider.ReadAsync(cancellation).ConfigureAwait(false);
+        var remoteMeta = await provider
+            .ReadAsync(cancellation)
+            .ConfigureAwait(false);
         SettingsBackupEnvelope remoteSnapshot;
 
         if (!remoteMeta.Exists || string.IsNullOrWhiteSpace(remoteMeta.Content))
         {
             // No remote backup yet: synthesize an empty remote envelope so the user can review
             // or upload local settings directly.
-            remoteSnapshot = new SettingsBackupEnvelope
-            {
-                Scope = localSnapshot.Scope
-            };
+            remoteSnapshot = new SettingsBackupEnvelope { Scope = localSnapshot.Scope };
         }
+
         else
         {
             var plaintext = SettingsSyncCrypto.IsEncryptedEnvelope(remoteMeta.Content)
@@ -125,7 +118,9 @@ public sealed class SettingsSyncOrchestrator
 
         var diff = SettingsThreeWayMerge.BuildDiff(localSnapshot, remoteSnapshot, baseline);
         var preview = new PendingSyncPreview(
-            PreviewId: Guid.NewGuid().ToString("N"),
+            PreviewId: Guid
+                .NewGuid()
+                .ToString("N"),
             SourceKind: "cloud",
             ProviderId: provider.ProviderId,
             ExpiresAt: _clock().Add(PreviewLifetime),
@@ -163,6 +158,7 @@ public sealed class SettingsSyncOrchestrator
         ArgumentNullException.ThrowIfNull(rollbackLocal);
 
         PendingSyncPreview preview;
+
         lock (_gate)
         {
             if (_pending is null || !string.Equals(_pending.PreviewId, previewId, StringComparison.Ordinal))
@@ -181,20 +177,26 @@ public sealed class SettingsSyncOrchestrator
         }
 
         var currentFingerprint = SettingsBackupSerializer.ComputeFingerprint(currentLocalSnapshot);
+
         if (!string.Equals(currentFingerprint, preview.LocalFingerprint, StringComparison.Ordinal))
         {
-            throw new InvalidOperationException("Local settings changed after the preview was generated. Please preview again.");
+            throw new InvalidOperationException(
+                "Local settings changed after the preview was generated. Please preview again."
+            );
         }
 
         SettingsBackupEnvelope finalSnapshot;
+
         if (direction == "cloud")
         {
             finalSnapshot = preview.RemoteSnapshot;
         }
+
         else if (direction == "local")
         {
             finalSnapshot = preview.LocalSnapshot;
         }
+
         else
         {
             finalSnapshot = SettingsThreeWayMerge.Resolve(
@@ -230,7 +232,10 @@ public sealed class SettingsSyncOrchestrator
         }
 
         // Re-verify remote version before writing to prevent silent overwrite.
-        var latestRemote = await provider.ReadAsync(cancellation).ConfigureAwait(false);
+        var latestRemote = await provider
+            .ReadAsync(cancellation)
+            .ConfigureAwait(false);
+
         if (!SameRemoteVersion(preview.RemoteMeta, latestRemote))
         {
             throw new SyncProviderException(
@@ -242,15 +247,17 @@ public sealed class SettingsSyncOrchestrator
         var remoteFingerprint = preview.RemoteMeta is { Exists: true }
             ? SettingsBackupSerializer.ComputeFingerprint(preview.RemoteSnapshot)
             : string.Empty;
-        var remoteNeedsUpload =
-            preview.RemoteMeta is not { Exists: true }
+        var remoteNeedsUpload = preview.RemoteMeta is not { Exists: true }
             || !string.Equals(finalFingerprint, remoteFingerprint, StringComparison.Ordinal)
-            || (preview.EncryptionEnabled != SettingsSyncCrypto.IsEncryptedEnvelope(preview.RemoteMeta.Content ?? string.Empty));
+            || (preview.EncryptionEnabled
+                != SettingsSyncCrypto.IsEncryptedEnvelope(preview.RemoteMeta.Content ?? string.Empty));
 
         RemoteBackupWriteResult? writeResult = null;
+
         if (remoteNeedsUpload)
         {
             var payload = SettingsBackupSerializer.SerializeEnvelope(finalSnapshot);
+
             if (preview.EncryptionEnabled)
             {
                 payload = SettingsSyncCrypto.Encrypt(payload, passphrase!);
@@ -267,12 +274,14 @@ public sealed class SettingsSyncOrchestrator
             {
                 applyLocal(finalSnapshot);
             }
+
             catch
             {
                 try
                 {
                     rollbackLocal(preview.LocalSnapshot);
                 }
+
                 catch
                 {
                     // Best-effort rollback; surface pending sync state to caller.
@@ -312,18 +321,24 @@ public sealed class SettingsSyncOrchestrator
     )
     {
         ArgumentNullException.ThrowIfNull(provider);
+
         if (!string.Equals(confirmationPhrase, DeleteConfirmationPhrase, StringComparison.Ordinal))
         {
             throw new InvalidOperationException("Confirmation phrase must match DELETE.");
         }
 
-        var existing = await provider.ReadAsync(cancellation).ConfigureAwait(false);
+        var existing = await provider
+            .ReadAsync(cancellation)
+            .ConfigureAwait(false);
+
         if (!existing.Exists)
         {
             return;
         }
 
-        await provider.DeleteAsync(existing, cancellation).ConfigureAwait(false);
+        await provider
+            .DeleteAsync(existing, cancellation)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -366,6 +381,7 @@ public sealed class SettingsSyncOrchestrator
             }
 
             var choices = new Dictionary<string, string>(StringComparer.Ordinal);
+
             foreach (var item in preview.Diff.Items)
             {
                 if (item.Recommended is null)
@@ -396,18 +412,22 @@ public sealed class SettingsSyncOrchestrator
                 null
             );
         }
+
         catch (SettingsSyncCryptoException ex) when (
-            ex.ErrorCode is SettingsSyncCryptoError.PassphraseRequired or SettingsSyncCryptoError.InvalidPassphrase
+            ex.ErrorCode is SettingsSyncCryptoError.PassphraseRequired
+                or SettingsSyncCryptoError.InvalidPassphrase
         )
         {
             return new AutoSyncRunResult("passphrase-locked", ex.Message, false, null);
         }
+
         catch (Exception ex)
         {
             var failures = Math.Max(1, previousFailures + 1);
             var minutes = Math.Max(30, intervalMinutes);
             var factor = Math.Pow(2, Math.Min(failures - 1, 10));
             var delay = TimeSpan.FromMinutes(minutes * factor);
+
             if (delay > MaxBackoff)
             {
                 delay = MaxBackoff;

@@ -21,15 +21,9 @@ public static class SettingsBackupSerializer
     /// </summary>
     public static readonly IReadOnlySet<string> ExcludedSettingsKeys = new HashSet<string>(StringComparer.Ordinal)
     {
-        "projects.ignored",
-        "api.enabled",
-        "sync.engine",
-        "language.welcomeDismissed",
-        "explorer.pinPersonalToBottom",
-        "format.useTabs",
-        "format.canonicalKeywords"
+        "projects.ignored", "api.enabled", "sync.engine", "language.welcomeDismissed", "explorer.pinPersonalToBottom",
+        "format.useTabs", "format.canonicalKeywords"
     };
-
     public const string KeyCustomThemes = "appearance.customThemes";
     public const string KeyKeybindings = "editor.keybindings";
     public const string KeyToolbar = "toolbar.pinnedCommands";
@@ -66,6 +60,7 @@ public static class SettingsBackupSerializer
         }
 
         var exportedUi = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+
         if (uiState is not null)
         {
             if (activeScope.Snippets && uiState.TryGetValue(UiKeySnippets, out var snippetsRaw))
@@ -113,10 +108,12 @@ public static class SettingsBackupSerializer
         }
 
         JsonDocument doc;
+
         try
         {
             doc = JsonDocument.Parse(rawJson);
         }
+
         catch (JsonException ex)
         {
             throw new FormatException("Backup JSON is not valid JSON.", ex);
@@ -125,6 +122,7 @@ public static class SettingsBackupSerializer
         using (doc)
         {
             var root = doc.RootElement;
+
             if (root.ValueKind != JsonValueKind.Object)
             {
                 throw new FormatException("Backup JSON root must be an object.");
@@ -133,6 +131,7 @@ public static class SettingsBackupSerializer
             if (root.TryGetProperty("format", out var formatProp))
             {
                 var format = formatProp.ValueKind == JsonValueKind.String ? formatProp.GetString() : null;
+
                 if (!string.Equals(format, SettingsBackupEnvelope.ExpectedFormat, StringComparison.Ordinal))
                 {
                     throw new FormatException("Unsupported backup format.");
@@ -149,12 +148,14 @@ public static class SettingsBackupSerializer
                 }
 
                 var declaredScope = SettingsSyncScope.Default;
+
                 if (root.TryGetProperty("scope", out var scopeProp) && scopeProp.ValueKind == JsonValueKind.Object)
                 {
                     declaredScope = JsonSerializer.Deserialize(
                         scopeProp.GetRawText(),
                         SettingsSyncJsonContext.Default.SettingsSyncScope
-                    ) ?? SettingsSyncScope.Default;
+                    )
+                        ?? SettingsSyncScope.Default;
                 }
 
                 var effectiveScope = filterScope ?? declaredScope;
@@ -165,20 +166,30 @@ public static class SettingsBackupSerializer
 
                 var cleanSettings = ExtractNormalizedSettings(rawSettings, effectiveScope);
                 var cleanUi = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+
                 if (root.TryGetProperty("uiState", out var uiProp) && uiProp.ValueKind == JsonValueKind.Object)
                 {
-                    if (effectiveScope.Snippets && uiProp.TryGetProperty(UiKeySnippets, out var sn) && sn.ValueKind == JsonValueKind.Object)
+                    if (
+                        effectiveScope.Snippets
+                        && uiProp.TryGetProperty(UiKeySnippets, out var sn)
+                        && sn.ValueKind == JsonValueKind.Object
+                    )
                     {
                         TryAddValidUiObject(cleanUi, UiKeySnippets, sn.GetRawText());
                     }
 
-                    if (effectiveScope.PaneLayout && uiProp.TryGetProperty(UiKeyPaneLayout, out var pl) && pl.ValueKind == JsonValueKind.Object)
+                    if (
+                        effectiveScope.PaneLayout
+                        && uiProp.TryGetProperty(UiKeyPaneLayout, out var pl)
+                        && pl.ValueKind == JsonValueKind.Object
+                    )
                     {
                         TryAddValidUiObject(cleanUi, UiKeyPaneLayout, pl.GetRawText());
                     }
                 }
 
-                var exportedAt = root.TryGetProperty("exportedAt", out var expProp) && expProp.ValueKind == JsonValueKind.String
+                var exportedAt = root.TryGetProperty("exportedAt", out var expProp)
+                    && expProp.ValueKind == JsonValueKind.String
                     ? expProp.GetString() ?? string.Empty
                     : string.Empty;
 
@@ -196,6 +207,7 @@ public static class SettingsBackupSerializer
             // Fallback: accept a raw settings.json object if it contains at least one recognized key.
             var fallbackScope = filterScope ?? SettingsSyncScope.Default;
             var fallbackSettings = ExtractNormalizedSettings(root, fallbackScope);
+
             if (fallbackSettings.Count == 0)
             {
                 throw new FormatException("JSON does not contain recognized XLIDE settings.");
@@ -220,6 +232,7 @@ public static class SettingsBackupSerializer
     {
         ArgumentNullException.ThrowIfNull(envelope);
         using var stream = new MemoryStream();
+
         using (var writer = new Utf8JsonWriter(stream))
         {
             writer.WriteStartObject();
@@ -231,7 +244,9 @@ public static class SettingsBackupSerializer
         }
 
         var hash = SHA256.HashData(stream.ToArray());
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        return Convert
+            .ToHexString(hash)
+            .ToLowerInvariant();
     }
 
     /// <summary>
@@ -243,8 +258,13 @@ public static class SettingsBackupSerializer
         ArgumentNullException.ThrowIfNull(current);
         ArgumentNullException.ThrowIfNull(merged);
 
-        using var currentDoc = JsonDocument.Parse(current.Normalized().ToJson());
+        using var currentDoc = JsonDocument.Parse(
+            current
+                .Normalized()
+                .ToJson()
+        );
         using var stream = new MemoryStream();
+
         using (var writer = new Utf8JsonWriter(stream))
         {
             writer.WriteStartObject();
@@ -323,9 +343,11 @@ public static class SettingsBackupSerializer
         // through ProductSettings.Parse -> Normalized() to enforce all domain bounds and types.
         var presentKeys = new HashSet<string>(StringComparer.Ordinal);
         using var filteredStream = new MemoryStream();
+
         using (var writer = new Utf8JsonWriter(filteredStream))
         {
             writer.WriteStartObject();
+
             foreach (var prop in rawSettings.EnumerateObject())
             {
                 if (!ShouldIncludeSettingKey(prop.Name, scope))
@@ -340,10 +362,13 @@ public static class SettingsBackupSerializer
             writer.WriteEndObject();
         }
 
-        var normalized = ProductSettings.Parse(Encoding.UTF8.GetString(filteredStream.ToArray())).Normalized();
+        var normalized = ProductSettings
+            .Parse(Encoding.UTF8.GetString(filteredStream.ToArray()))
+            .Normalized();
         var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
 
         using var normalizedDoc = JsonDocument.Parse(normalized.ToJson());
+
         foreach (var prop in normalizedDoc.RootElement.EnumerateObject())
         {
             if (presentKeys.Contains(prop.Name) && ShouldIncludeSettingKey(prop.Name, scope))
@@ -365,11 +390,13 @@ public static class SettingsBackupSerializer
         try
         {
             using var doc = JsonDocument.Parse(rawJson);
+
             if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
                 target[key] = doc.RootElement.Clone();
             }
         }
+
         catch (JsonException)
         {
             // Ignore malformed UI state entries instead of failing the entire backup.
@@ -379,6 +406,7 @@ public static class SettingsBackupSerializer
     private static void WriteSortedObject(Utf8JsonWriter writer, Dictionary<string, JsonElement> map)
     {
         writer.WriteStartObject();
+
         foreach (var key in map.Keys.OrderBy(static k => k, StringComparer.Ordinal))
         {
             writer.WritePropertyName(key);
@@ -394,7 +422,10 @@ public static class SettingsBackupSerializer
         {
             case JsonValueKind.Object:
                 writer.WriteStartObject();
-                foreach (var prop in element.EnumerateObject().OrderBy(static p => p.Name, StringComparer.Ordinal))
+
+                foreach (var prop in element
+                    .EnumerateObject()
+                    .OrderBy(static p => p.Name, StringComparer.Ordinal))
                 {
                     writer.WritePropertyName(prop.Name);
                     WriteCanonicalElement(writer, prop.Value);
@@ -405,6 +436,7 @@ public static class SettingsBackupSerializer
 
             case JsonValueKind.Array:
                 writer.WriteStartArray();
+
                 foreach (var item in element.EnumerateArray())
                 {
                     WriteCanonicalElement(writer, item);
