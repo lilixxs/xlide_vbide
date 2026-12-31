@@ -170,6 +170,9 @@ export function createModalsAndDialogs(deps: ModalsAndDialogsDeps): ModalsAndDia
           target: "host",
         }),
       openCodeStyle,
+      {
+        request: (action, args, body) => bridge.requestSettingsSync(action, args, body),
+      },
     );
   };
 

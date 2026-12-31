@@ -1402,6 +1402,15 @@ public sealed record ApiResultMessage(
 );
 
 /// <summary>
+/// Settings backup and cloud sync reply message carrying a serialized JSON payload.
+/// </summary>
+public sealed record SettingsSyncResultMessage(
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("id")] int Id,
+    [property: JsonPropertyName("json")] string Json
+);
+
+/// <summary>
 /// One number, meaning "the change log has moved on since you last read it". Carries nothing
 /// else on purpose: the pane's counts are whole-text comparisons and are never computed on the
 /// write path, so this is a tap on the shoulder rather than an update.
@@ -1613,6 +1622,7 @@ public sealed record ReferenceMapResultMessage(
 [JsonSerializable(typeof(CodeObjectsResultMessage))]
 [JsonSerializable(typeof(DesignerAutoSizeResultMessage))]
 [JsonSerializable(typeof(SyncResultMessage))]
+[JsonSerializable(typeof(SettingsSyncResultMessage))]
 [JsonSerializable(typeof(SetLanguageFactsMessage))]
 [JsonSerializable(typeof(SurfaceCodeTag))]
 [JsonSerializable(typeof(SetTagsMessage))]

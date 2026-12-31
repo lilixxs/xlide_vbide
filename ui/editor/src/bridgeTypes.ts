@@ -283,6 +283,7 @@ export type HostMessage =
   | { type: "changesResult"; id: number; json: string }
   | { type: "scmResult"; id: number; json: string }
   | { type: "apiResult"; id: number; json: string }
+  | { type: "settingsSyncResult"; id: number; json: string }
   | { type: "changesStamp"; stamp: number }
   | { type: "scmStamp"; stamp: number }
   | { type: "powerQueryResult"; id: number; json: string }
@@ -976,6 +977,7 @@ export type ClientMessage =
   | { type: "pqModalState"; open: boolean }
   | { type: "pqDirtyState"; dirty: boolean }
   | ({ type: "api"; id: number } & Record<string, string | number>)
+  | ({ type: "settingsSync"; id: number } & Record<string, string | number>)
   | { type: "obLibraries"; id: number }
   | { type: "obTypes"; id: number; library: string }
   | { type: "obMembers"; id: number; library: string; typeName: string }

@@ -19,6 +19,7 @@ editor settings, code-editor splits, and native window geometry are retained.
   agent API switch, and `update.checkOnStart`, whether the editor asks GitHub for the newest
   release once per Office session. Existing settings files keep their format and location.
 - `sync.json` holds each project's import/export choices and source-control folder.
+- `settings-sync.json` stores Settings Backup & Sync scope, cloud backend configuration (WebDAV or GitHub Secret Gist), DPAPI-protected connection credentials and remembered encryption passphrases, and per-backend sync baselines.
 - `ui-state.json` holds pane visibility, active pane tabs, dock sides, tab order, split
   proportions, pane sizes, the Source Control divider, editor group geometry, the
   editor and Object Browser windows' normal bounds and maximized state, and

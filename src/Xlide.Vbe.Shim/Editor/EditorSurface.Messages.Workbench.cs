@@ -451,6 +451,18 @@ internal sealed partial class EditorSurface : IDisposable
 
                 return true;
 
+            case "settingsSync":
+                if (root.GetOptionalInt32("id") is { } settingsSyncRequestId)
+                {
+                    SettingsSyncRequested?.Invoke(
+                        settingsSyncRequestId,
+                        UnpackRouteArguments(root, excludeBody: true),
+                        root.GetOptionalString("body") ?? string.Empty
+                    );
+                }
+
+                return true;
+
             case "sync":
                 if (root.GetOptionalInt32("id") is { } syncRequestId)
                 {

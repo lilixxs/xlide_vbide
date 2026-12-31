@@ -1247,6 +1247,28 @@ internal sealed partial class EditorSurface : IDisposable
         );
     }
 
+    public void ShowSettingsSyncResult(int requestId, string json)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+
+        if (!_loaded)
+        {
+            return;
+        }
+
+        Post(
+            JsonSerializer.Serialize(
+                new SettingsSyncResultMessage("settingsSyncResult", requestId, json),
+                EditorMessageContext.Default.SettingsSyncResultMessage
+            )
+        );
+    }
+
+    /// <summary>
+    /// The Settings Backup &amp; Sync panel asking for local export/import or cloud sync actions.
+    /// </summary>
+    public Action<int, IReadOnlyDictionary<string, string>, string>? SettingsSyncRequested { get; set; }
+
     /// <summary>
     /// The dialog asking what an import or export would do, or asking for it to be done.
     /// </summary>

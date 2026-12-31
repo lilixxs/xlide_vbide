@@ -1131,6 +1131,8 @@ internal sealed partial class AddInSession : IDisposable
         _editorSurface.PowerQueryModalStateChanged = open => _pqModalOpen = open;
         _editorSurface.PowerQueryDirtyStateChanged = dirty => _pqHasDirtyDrafts = dirty;
         _editorSurface.ApiRequested = OnApiRequested;
+        _editorSurface.SettingsSyncRequested = OnSettingsSyncRequested;
+        InitializeSettingsSync();
         _editorSurface.SemanticTokensRequested = OnSemanticTokensRequested;
         _editorSurface.LiveAnalysisDue = OnLiveAnalysisDue;
         _editorSurface.LiveTextPushed = (module, project, full, edits, length) => _analysis?.NotifyLiveText(
@@ -2213,6 +2215,8 @@ internal sealed partial class AddInSession : IDisposable
 
     public void Dispose()
     {
+        DisposeSettingsSync();
+
         try
         {
             Stop();
