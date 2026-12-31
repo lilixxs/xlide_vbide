@@ -11,11 +11,13 @@ export type PreferenceKey =
   | "workbookHealthDialog"
   | "moduleTemplateDialog"
   | "refMapDialog"
+  | "codeStyleDialog"
   | "hotkeyPins"
   | "debugInlineValues"
   | "builtinSnippets"
   | "customModuleTemplates"
-  | "profilerTimeout";
+  | "profilerTimeout"
+  | "breakpoints";
 const legacyKeys: Record<PreferenceKey, string> = {
   paneLayout: "xlide.docks.v1",
   sourceControl: "xlide.scm.v1",
@@ -29,15 +31,18 @@ const legacyKeys: Record<PreferenceKey, string> = {
   workbookHealthDialog: "xlide.workbookHealthDialog.layout",
   moduleTemplateDialog: "xlide.moduleTemplateDialog.layout",
   refMapDialog: "xlide.refMapDialog.layout",
+  codeStyleDialog: "xlide.codeStyleDialog.layout",
   hotkeyPins: "xlide.hotkeyPins.v1",
   debugInlineValues: "xlide.debugInlineValues.v1",
   builtinSnippets: "xlide.builtinSnippets.v1",
   customModuleTemplates: "xlide.customModuleTemplates.v1",
   profilerTimeout: "xlide.profilerTimeout.v1",
+  breakpoints: "xlide.breakpoints.v1",
 };
 const values = new Map<PreferenceKey, string>();
 const foundOnLoad = new Set<PreferenceKey>();
 const listeners = new Map<PreferenceKey, (value: string) => void>();
+const notifying = new Set<PreferenceKey>();
 let hydrated = false;
 let save: ((key: PreferenceKey, value: string) => void) | null = null;
 
@@ -55,7 +60,11 @@ export function readUiPreference(key: PreferenceKey): string | null {
   }
 }
 
-export function writeUiPreference(key: PreferenceKey, value: string): void {
+export function writeUiPreference(
+  key: PreferenceKey,
+  value: string,
+  options?: { notify?: boolean },
+): void {
   values.set(key, value);
   try {
     localStorage.setItem(legacyKeys[key], value);
@@ -63,6 +72,17 @@ export function writeUiPreference(key: PreferenceKey, value: string): void {
     console.warn("[xlide] UI preference cache could not be written", error);
   }
   if (hydrated) save?.(key, value);
+  if (options?.notify && !notifying.has(key)) {
+    const listener = listeners.get(key);
+    if (listener) {
+      notifying.add(key);
+      try {
+        listener(value);
+      } finally {
+        notifying.delete(key);
+      }
+    }
+  }
 }
 
 /** Reads a raw WebView-local storage key safely (returns null when storage is unavailable). */

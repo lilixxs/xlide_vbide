@@ -1,11 +1,12 @@
 import { formatBadgeCount, type ProblemBadgeSummary, type ProblemBadgeType } from "../badges.js";
 import { currentSettings } from "../settings.js";
-import { isImeComposing, uiT } from "../i18n.js";
+import { isImeComposing, uiEn, uiT } from "../i18n.js";
 import type { FolderNode } from "../foldertree.js";
 import { memberGlyphElement, scrollRowWithLookahead } from "../membericons.js";
 import { orderMembers } from "../memberorder.js";
 import {
   ComponentKind,
+  buildTypeGroups,
   countModules,
   indent,
   kindFolderLabelKey,
@@ -15,11 +16,15 @@ import {
   orderExplorerProjects,
   problemCountKey,
   selectorForTreeItem,
+  typeGroupIdOf,
+  typeGroupLabelKey,
   type ExplorerComponent,
   type ExplorerProcedure,
   type ExplorerProject,
   type ExplorerSort,
+  type ExplorerTypeGroup,
   type ExplorerView,
+  type TypeGroupId,
 } from "./model.js";
 import type { ExplorerPowerQuerySection } from "./powerQuery.js";
 import { sf } from "../sf.js";
@@ -91,7 +96,7 @@ export function createExplorerHeader(
   collapseBtn.innerHTML = '<span class="codicon codicon-collapse-all" aria-hidden="true"></span>';
   collapseBtn.addEventListener("click", () => callbacks.onCollapseAll());
 
-  topRow.append(tabs, sortLabelEl, collapseBtn);
+  topRow.append(sortLabelEl, collapseBtn);
 
   const filterInput = document.createElement("input");
   filterInput.id = "explorer-filter";
@@ -138,9 +143,10 @@ export function createExplorerHeader(
     }
   });
 
-  views.replaceChildren(topRow, filterInput);
+  views.replaceChildren(tabs, topRow, filterInput);
   for (const [view, key] of [
     ["tree", "ui.vbide.explorer.tabTree"],
+    ["type", "ui.vbide.explorer.tabType"],
     ["folders", "ui.vbide.explorer.tabFolders"],
   ] as const) {
     const tab = document.createElement("button");
@@ -182,7 +188,7 @@ export function createExplorerHeader(
           : (currentIdx + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
     const target = buttons[nextIdx];
     if (target) {
-      const nextView = target.dataset.view as "tree" | "folders" | undefined;
+      const nextView = target.dataset.view as ExplorerView | undefined;
       if (nextView && currentSettings().explorerView !== nextView) {
         callbacks.onChangeView(nextView);
       }
@@ -211,6 +217,10 @@ export function createExplorerHeader(
       const treeTab = views.querySelector<HTMLElement>('[data-view="tree"]');
       if (treeTab) {
         treeTab.textContent = uiT("ui.vbide.explorer.tabTree");
+      }
+      const typeTab = views.querySelector<HTMLElement>('[data-view="type"]');
+      if (typeTab) {
+        typeTab.textContent = uiT("ui.vbide.explorer.tabType");
       }
       const foldersTab = views.querySelector<HTMLElement>('[data-view="folders"]');
       if (foldersTab) {
@@ -282,6 +292,53 @@ export function createFolderRow(
 
   if (!isOpen) {
     const count = countModules(folder);
+    const badge = document.createElement("span");
+    badge.className = "tree-kind";
+    badge.textContent =
+      count === 1
+        ? uiT("ui.views.explorer.oneModule")
+        : uiT("ui.views.explorer.manyModules", { count });
+    row.appendChild(badge);
+  }
+
+  return row;
+}
+
+/**
+ * A native VBE-style component type bucket row in Type view (#631): twisty, folder glyph,
+ * host-appropriate type label, and a module count when folded.
+ */
+export function createTypeGroupRow(
+  group: ExplorerTypeGroup,
+  project: string,
+  labelText: string,
+  isOpen: boolean,
+): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "tree-folder";
+  row.dataset.typeGroup = group.id;
+  row.dataset.typeGroupProject = project;
+  row.tabIndex = 0;
+  row.setAttribute("role", "treeitem");
+  row.setAttribute("aria-level", "2");
+  row.setAttribute("aria-expanded", String(isOpen));
+
+  const chevron = document.createElement("span");
+  chevron.className = `codicon codicon-chevron-${isOpen ? "down" : "right"} tree-twisty`;
+  chevron.setAttribute("aria-hidden", "true");
+
+  const glyph = document.createElement("span");
+  glyph.className = `codicon codicon-${isOpen ? "folder-opened" : "folder"}`;
+  glyph.setAttribute("aria-hidden", "true");
+
+  const label = document.createElement("span");
+  label.className = "tree-folder-name";
+  label.textContent = labelText;
+
+  row.append(chevron, glyph, label);
+
+  if (!isOpen) {
+    const count = group.components.length;
     const badge = document.createElement("span");
     badge.className = "tree-kind";
     badge.textContent =
@@ -449,22 +506,35 @@ export function createModuleRow(
  * The designer, as a child of its form. Carries its own data attribute rather than reusing the
  * procedure's, because it is not a line in a file.
  */
-export function createDesignerRow(module: string, project: string, depth = 0): HTMLElement {
+export function createDesignerRow(
+  module: string,
+  project: string,
+  depth = 0,
+  isActive = false,
+): HTMLElement {
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "tree-item tree-proc";
+  button.className = "tree-item tree-proc" + (isActive ? " active" : "");
   indent(button, depth);
   button.dataset.designerModule = module;
   button.dataset.designerProject = project;
   button.title = uiT("ui.vbide.explorer.openDesignerFor", { module });
   button.setAttribute("role", "treeitem");
   button.setAttribute("aria-level", String(depth + 3));
+  button.setAttribute("aria-selected", String(isActive));
+  if (isActive) {
+    button.setAttribute("aria-current", "page");
+  }
 
   const glyph = document.createElement("span");
   glyph.className = "codicon codicon-symbol-color";
   glyph.setAttribute("aria-hidden", "true");
 
-  button.append(glyph, document.createTextNode(uiT("ui.views.explorer.designerLabel")));
+  const label = document.createElement("span");
+  label.className = "tree-proc-name";
+  label.textContent = uiT("ui.views.explorer.designerLabel");
+
+  button.append(glyph, label);
   return button;
 }
 
@@ -525,14 +595,17 @@ export interface ExplorerTreeRenderContext {
   filterText: string;
   active: string | null;
   activeProject: string | null;
+  activeFace?: string | null;
   selected: string | null;
   selectedProject: string | null;
   currentProcedure: { module: string; project: string | null; name: string; line: number } | null;
   problemCounts: ReadonlyMap<string, ProblemBadgeSummary>;
   outlines: ReadonlyMap<string, ExplorerProcedure[]>;
   pq: ExplorerPowerQuerySection;
+  hostApp: string | null;
   isProjectExpanded(project: string): boolean;
   isFolderExpanded(project: string, path: string): boolean;
+  isTypeGroupExpanded(project: string, group: TypeGroupId): boolean;
   hasExplicitFolders(project: ExplorerProject): boolean;
   folderTreeOf(project: ExplorerProject): FolderNode<ExplorerComponent>;
   isUnfolded(module: string, project: string): boolean;
@@ -543,6 +616,16 @@ export interface ExplorerTreeRenderContext {
     line: number;
   }): number | null;
 }
+
+interface ExplorerDomProcIndex {
+  byKey: Map<string, HTMLElement>;
+  byModuleLine: Map<string, HTMLElement>;
+  renderedModules: Set<string>;
+  currentRow: HTMLElement | null;
+}
+
+/** Per-tree O(1) index of drawn procedure rows so caret movement never scans the full Explorer DOM (#579). */
+const procDomIndex = new WeakMap<HTMLElement, ExplorerDomProcIndex>();
 
 /**
  * Renders the complete explorer tree into `ctx.root`, preserving scroll position and keyboard focus.
@@ -558,6 +641,12 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
   const focusSelector = focused ? selectorForTreeItem(focused) : null;
 
   const rows = document.createDocumentFragment();
+  const domIndex: ExplorerDomProcIndex = {
+    byKey: new Map(),
+    byModuleLine: new Map(),
+    renderedModules: new Set(),
+    currentRow: null,
+  };
   const view = currentSettings().explorerView;
   const sort = currentSettings().explorerSort;
   const needle = ctx.filterText;
@@ -567,16 +656,21 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
     const compLower = component.name.toLowerCase();
     const projLower = project.toLowerCase();
     const isUnfolded = ctx.isUnfolded(component.name, project);
-    const isActive =
+    const isActiveComponent =
       ctx.active !== null &&
       ctx.activeProject !== null &&
       compLower === ctx.active.toLowerCase() &&
       projLower === ctx.activeProject.toLowerCase();
-    const isSelected =
+    const isSelectedComponent =
       ctx.selected !== null &&
       ctx.selectedProject !== null &&
       compLower === ctx.selected.toLowerCase() &&
       projLower === ctx.selectedProject.toLowerCase();
+    const isDesignActive =
+      component.kind === ComponentKind.Form && isActiveComponent && ctx.activeFace === "design";
+    const showDesignerActive = isDesignActive && isUnfolded;
+    const isActive = isActiveComponent && !showDesignerActive;
+    const isSelected = isSelectedComponent && !(showDesignerActive && isActiveComponent);
     const problemSummary = ctx.problemCounts.get(problemCountKey(project, component.name));
 
     rows.appendChild(
@@ -594,14 +688,15 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
     }
 
     if (component.kind === ComponentKind.Form) {
-      rows.appendChild(createDesignerRow(component.name, project, depth));
+      rows.appendChild(createDesignerRow(component.name, project, depth, showDesignerActive));
     }
 
     const current = ctx.currentProcedure;
     const marked =
+      !showDesignerActive &&
       current !== null &&
-      current.module === component.name &&
-      (current.project === null || current.project === project)
+      current.module.toLowerCase() === compLower &&
+      (current.project === null || current.project.toLowerCase() === projLower)
         ? ctx.markedRow(current)
         : null;
 
@@ -611,7 +706,19 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
     )) {
       const isCurrent =
         marked !== null && procedure.line === marked && procedure.name === current!.name;
-      rows.appendChild(createProcedureRow(component.name, procedure, project, depth, isCurrent));
+      const procRow = createProcedureRow(component.name, procedure, project, depth, isCurrent);
+      const exactKey = `${projLower}\0${compLower}\0${procedure.line}`;
+      const modLineKey = `${compLower}\0${procedure.line}`;
+      domIndex.byKey.set(exactKey, procRow);
+      if (!domIndex.byModuleLine.has(modLineKey)) {
+        domIndex.byModuleLine.set(modLineKey, procRow);
+      }
+      domIndex.renderedModules.add(`${projLower}\0${compLower}`);
+      domIndex.renderedModules.add(`\0${compLower}`);
+      if (isCurrent) {
+        domIndex.currentRow = procRow;
+      }
+      rows.appendChild(procRow);
     }
   };
 
@@ -634,6 +741,23 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
     }
   };
 
+  const renderTypeGroups = (
+    groups: readonly ExplorerTypeGroup[],
+    project: string,
+    forceOpen = false,
+  ): void => {
+    for (const group of groups) {
+      const isOpen = forceOpen || ctx.isTypeGroupExpanded(project, group.id);
+      const label = uiT(typeGroupLabelKey(group.id, ctx.hostApp));
+      rows.appendChild(createTypeGroupRow(group, project, label, isOpen));
+      if (isOpen) {
+        for (const component of group.components) {
+          renderModule(component, project, 1);
+        }
+      }
+    }
+  };
+
   const orderedProjects = orderExplorerProjects(
     ctx.projects,
     currentSettings().explorerPersonalWorkbookMode,
@@ -650,6 +774,13 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
           (c.folder ?? "").toLowerCase().includes(needle)
         ) {
           return true;
+        }
+        if (view === "type") {
+          const groupKey = typeGroupLabelKey(typeGroupIdOf(c.kind), ctx.hostApp);
+          return (
+            uiEn(groupKey).toLowerCase().includes(needle) ||
+            uiT(groupKey).toLowerCase().includes(needle)
+          );
         }
         if (view === "folders" && !ctx.hasExplicitFolders(project)) {
           const rawKindFolder = kindFolderName(c.kind);
@@ -668,8 +799,12 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
       }
       matchedAny = true;
       rows.appendChild(createProjectRow(project, true));
-      for (const component of matching.sort(moduleOrder(sort))) {
-        renderModule(component, project.name, 0);
+      if (view === "type") {
+        renderTypeGroups(buildTypeGroups(matching, sort), project.name, true);
+      } else {
+        for (const component of matching.sort(moduleOrder(sort))) {
+          renderModule(component, project.name, 0);
+        }
       }
       if (hasMatchingPq) {
         ctx.pq.renderSection(rows, project.name, needle);
@@ -681,6 +816,12 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
     rows.appendChild(createProjectRow(project, isOpen));
 
     if (!isOpen) {
+      continue;
+    }
+
+    if (view === "type") {
+      renderTypeGroups(buildTypeGroups(project.components, sort), project.name);
+      ctx.pq.renderSection(rows, project.name, "");
       continue;
     }
 
@@ -709,6 +850,7 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
   }
 
   root.replaceChildren(rows);
+  procDomIndex.set(root, domIndex);
   if (scrollTop !== 0) {
     root.scrollTop = scrollTop;
   }
@@ -724,23 +866,60 @@ export function renderExplorerTree(ctx: ExplorerTreeRenderContext): ExplorerView
  */
 export function moveProcedureMarkInDom(
   root: HTMLElement,
-  expandedModule: string | null,
+  isModuleUnfolded: (module: string, project: string | null) => boolean,
   next: { module: string; project: string | null; name: string; line: number } | null,
   line: number | null,
 ): boolean {
+  const index = procDomIndex.get(root);
+  if (index) {
+    let target: HTMLElement | null = null;
+    if (next !== null && line !== null) {
+      const modLower = next.module.toLowerCase();
+      const projLower = next.project?.toLowerCase() ?? null;
+      target =
+        projLower !== null
+          ? (index.byKey.get(`${projLower}\0${modLower}\0${line}`) ?? null)
+          : (index.byModuleLine.get(`${modLower}\0${line}`) ?? null);
+
+      if (target === null && isModuleUnfolded(next.module, next.project)) {
+        const renderedKey = projLower !== null ? `${projLower}\0${modLower}` : `\0${modLower}`;
+        if (index.renderedModules.has(renderedKey)) {
+          return false;
+        }
+      }
+    }
+
+    if (index.currentRow && index.currentRow !== target) {
+      index.currentRow.classList.remove("current");
+      index.currentRow.removeAttribute("aria-current");
+    }
+    index.currentRow = target;
+
+    if (target !== null) {
+      target.classList.add("current");
+      target.setAttribute("aria-current", "location");
+      if (currentSettings().treeFollowsEditor && !root.matches(":hover")) {
+        scrollRowWithLookahead(root, target, null, 2);
+      }
+    }
+    return true;
+  }
+
   let target: HTMLElement | null = null;
   if (next !== null && line !== null) {
+    const nextModLower = next.module.toLowerCase();
+    const nextProjLower = next.project?.toLowerCase() ?? null;
     for (const row of root.querySelectorAll<HTMLElement>(`.tree-proc[data-proc-line="${line}"]`)) {
       if (
-        row.dataset.procModule === next.module &&
-        (next.project === null || row.dataset.procProject === next.project)
+        row.dataset.procModule?.toLowerCase() === nextModLower &&
+        (nextProjLower === null || row.dataset.procProject?.toLowerCase() === nextProjLower)
       ) {
         target = row;
         break;
       }
     }
 
-    if (target === null && expandedModule === next.module) {
+    if (target === null && isModuleUnfolded(next.module, next.project)) {
       const selector =
         next.project !== null
           ? `.tree-proc[data-proc-module="${CSS.escape(next.module)}"][data-proc-project="${CSS.escape(next.project)}"]`
@@ -785,6 +964,9 @@ export function findProjectDropTarget(
     const proj =
       el.dataset.project ??
       el.dataset.inProject ??
+      el.dataset.typeGroupProject ??
+      el.dataset.procProject ??
+      el.dataset.designerProject ??
       el.dataset.folderProject ??
       el.dataset.pqProject ??
       el.dataset.pqRoot ??

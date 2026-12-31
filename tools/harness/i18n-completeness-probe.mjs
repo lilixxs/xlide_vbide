@@ -45,6 +45,10 @@ const DRIVE = String.raw`(async () => {
       "#immediate-log .immediate-line.result",
       "#template-preview",
       ".theme-preview",
+      "#codestyle-preview-output .cs-code-line",
+      ".cs-rule-code",
+      ".cs-focus-chip",
+      ".cs-opt-chips .cs-chip-check",
       ".replace-diff",
       ".pq-m-editor",
       "kbd",
@@ -79,6 +83,12 @@ const DRIVE = String.raw`(async () => {
       "ASCII",
       "UTF-8",
       "ANSI",
+      "CRLF",
+      "LF",
+      "Excel",
+      "Word",
+      "PowerPoint",
+      "Access",
       "JSON",
       "CSV",
       "Markdown",
@@ -463,6 +473,21 @@ const DRIVE = String.raw`(async () => {
         "pane:explorer-folders",
         document.querySelectorAll('#sidebar-tree .tree-folder[data-kind-folder="true"]').length,
       );
+      const typeTabBtn = document.querySelector('#explorer-views button[data-view="type"]');
+      if (typeTabBtn) {
+        typeTabBtn.click();
+        await sleep(90);
+        for (const proj of [...document.querySelectorAll('#sidebar-tree .tree-project[aria-expanded="false"]')]) {
+          proj.click();
+          await sleep(30);
+        }
+        auditSurface(
+          "pane:explorer-type",
+          document.querySelectorAll('#sidebar-tree [data-type-group]').length,
+        );
+      } else {
+        visited["pane:explorer-type"] = 0;
+      }
       document.querySelector('#explorer-views button[data-view="tree"]')?.click();
       await sleep(60);
     } else {
@@ -576,6 +601,7 @@ const DRIVE = String.raw`(async () => {
     // 5. All Modal Dialogs
     const modalActions = [
       ["modal:settings", () => act("settings")],
+      ["modal:codestyle", () => act("codeStyle")],
       ["modal:analysis-rules", () => act("toolbar", { command: "openAnalysisRules" })],
       ["modal:snippets", () => act("toolbar", { command: "openSnippets" })],
       ["modal:hotkeys", () => act("toolbar", { command: "openHotkeys" })],
@@ -630,6 +656,12 @@ const DRIVE = String.raw`(async () => {
             tab.click();
             await sleep(40);
             auditSurface("modal:themes:" + (tab.dataset.tab || "tab"), true);
+          }
+        } else if (label === "modal:codestyle") {
+          for (const tab of [...document.querySelectorAll("#codestyle-card [role='tab']")]) {
+            tab.click();
+            await sleep(50);
+            auditSurface("modal:codestyle:" + (tab.id || "tab"), true);
           }
         } else if (label === "modal:hotkeys") {
           for (const tab of [...document.querySelectorAll("#hotkeys-card [role='tab']")]) {

@@ -1,6 +1,8 @@
 import * as monaco from "monaco-editor/editor/editor.api.js";
+import { CommandsRegistry } from "monaco-editor/platform/commands/common/commands.js";
 import type { EditorBridge } from "../bridge.js";
 import { showContextMenu } from "../contextmenu.js";
+import { isPowerQueryFace } from "../documents.js";
 import { openHelpDialog } from "../helpdialog.js";
 import {
   canRunCustomHotkeyInImmediate,
@@ -157,6 +159,7 @@ export interface GlobalHotkeysDeps {
   workspace: Workspace;
   getShell: () => Shell | undefined;
   openSettings: () => void;
+  openCodeStyle: () => void;
   openHotkeys: () => void;
   toggleQuickReference: () => void;
   openThemes: () => void;
@@ -172,6 +175,7 @@ export function installGlobalHotkeys(deps: GlobalHotkeysDeps): void {
     workspace,
     getShell,
     openSettings,
+    openCodeStyle,
     openHotkeys,
     toggleQuickReference,
     openThemes,
@@ -211,6 +215,10 @@ export function installGlobalHotkeys(deps: GlobalHotkeysDeps): void {
       }
       if (toolbarCmd.id === "openAnalysisRules") {
         openAnalysisRules();
+        return true;
+      }
+      if (toolbarCmd.id === "openCodeStyle") {
+        openCodeStyle();
         return true;
       }
       if (toolbarCmd.id === "openSnippets") {
@@ -292,6 +300,26 @@ export function installGlobalHotkeys(deps: GlobalHotkeysDeps): void {
       case "xlide.outline":
         shell?.showOutline(true);
         return true;
+      case "actions.find":
+      case "xlide.search.open": {
+        const activeDoc = workspace.activeDocument();
+        const targetId =
+          !activeDoc || !activeDoc.face || isPowerQueryFace(activeDoc)
+            ? "xlide.search.open"
+            : commandId;
+        workspace.activeEditor().getAction(targetId)?.run();
+        return true;
+      }
+      case "editor.action.startFindReplaceAction":
+      case "xlide.search.replace": {
+        const activeDoc = workspace.activeDocument();
+        const targetId =
+          !activeDoc || !activeDoc.face || isPowerQueryFace(activeDoc)
+            ? "xlide.search.replace"
+            : commandId;
+        workspace.activeEditor().getAction(targetId)?.run();
+        return true;
+      }
       case "xlide.search.project":
         workspace.activeEditor().getAction("xlide.search.project")?.run();
         return true;
@@ -302,9 +330,25 @@ export function installGlobalHotkeys(deps: GlobalHotkeysDeps): void {
         workspace.activeEditor().trigger("xlide", "cursorUndo", null);
         return true;
       default: {
-        const action = workspace.activeEditor().getAction(commandId);
+        const editor = workspace.activeEditor();
+        const action = editor.getAction(commandId);
         if (action) {
           void action.run();
+          return true;
+        }
+        // Monaco registers newer EditorAction2 commands (such as editor.action.revealDefinition
+        // and editor.action.quickFix) directly in CommandsRegistry rather than editor._actions, so
+        // getAction() returns null even though editor.trigger() executes them via ICommandService (#588).
+        if (CommandsRegistry.getCommand(commandId)) {
+          const activeDoc = workspace.activeDocument();
+          const showingCodeEditor =
+            activeDoc !== null && (!activeDoc.face || isPowerQueryFace(activeDoc));
+          if (showingCodeEditor && editor.getModel()) {
+            if (!editor.hasTextFocus()) {
+              editor.focus();
+            }
+            editor.trigger("xlide", commandId, null);
+          }
           return true;
         }
         return false;

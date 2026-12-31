@@ -1,6 +1,7 @@
 import type * as monaco from "monaco-editor/editor/editor.api.js";
 import { docKeyOf, type DocumentId, type DocumentStore } from "../documents.js";
 import { uiT } from "../i18n.js";
+import { scanProceduresLines } from "../procedureat.js";
 import { remember } from "../bridgeHelpers.js";
 import type {
   FormMarkupApplied,
@@ -98,6 +99,30 @@ export class BridgeLanguageAndDesigner {
     this.inFlightOutlines.clear();
   }
 
+  renameProject(oldProject: string, newProject: string): void {
+    const oldLow = oldProject.trim().toLowerCase();
+    const nextLow = newProject.trim().toLowerCase();
+    if (!oldLow || !nextLow || oldLow === nextLow) {
+      return;
+    }
+    const prefix = `${oldLow}\0`;
+    const nextPrefix = `${nextLow}\0`;
+    const rekeyMap = <T>(map: Map<string, T>): void => {
+      for (const [k, val] of [...map]) {
+        if (k.startsWith(prefix)) {
+          map.delete(k);
+          map.set(`${nextPrefix}${k.slice(prefix.length)}`, val);
+        }
+      }
+    };
+    rekeyMap(this.formMarkupWatchers);
+    rekeyMap(this.formMarkupAppliedWatchers);
+    rekeyMap(this.formMarkupLintWatchers);
+    rekeyMap(this.designerApplySaveWatchers);
+    rekeyMap(this.docAnalysisEpoch);
+    this.clearCaches();
+  }
+
   onAnalysisMoved(): void {
     this.analysisEpoch += 1;
     this.colouringByDoc.clear();
@@ -132,6 +157,14 @@ export class BridgeLanguageAndDesigner {
     });
   }
 
+  private static removeWatcher<T>(map: Map<string, T>, watcher: T): void {
+    for (const [k, candidate] of map) {
+      if (candidate === watcher) {
+        map.delete(k);
+      }
+    }
+  }
+
   /** Watches a form's projection answers; returns the unwatch. One watcher per form. */
   onFormMarkup(
     module: string,
@@ -141,9 +174,7 @@ export class BridgeLanguageAndDesigner {
     const key = docKeyOf(module, project);
     this.formMarkupWatchers.set(key, watcher);
     return () => {
-      if (this.formMarkupWatchers.get(key) === watcher) {
-        this.formMarkupWatchers.delete(key);
-      }
+      BridgeLanguageAndDesigner.removeWatcher(this.formMarkupWatchers, watcher);
     };
   }
 
@@ -171,9 +202,7 @@ export class BridgeLanguageAndDesigner {
     const key = docKeyOf(module, project);
     this.formMarkupAppliedWatchers.set(key, watcher);
     return () => {
-      if (this.formMarkupAppliedWatchers.get(key) === watcher) {
-        this.formMarkupAppliedWatchers.delete(key);
-      }
+      BridgeLanguageAndDesigner.removeWatcher(this.formMarkupAppliedWatchers, watcher);
     };
   }
 
@@ -230,9 +259,7 @@ export class BridgeLanguageAndDesigner {
     const key = docKeyOf(module, project);
     this.formMarkupLintWatchers.set(key, watcher);
     return () => {
-      if (this.formMarkupLintWatchers.get(key) === watcher) {
-        this.formMarkupLintWatchers.delete(key);
-      }
+      BridgeLanguageAndDesigner.removeWatcher(this.formMarkupLintWatchers, watcher);
     };
   }
 
@@ -256,9 +283,7 @@ export class BridgeLanguageAndDesigner {
     const key = docKeyOf(module, project);
     this.designerApplySaveWatchers.set(key, watcher);
     return () => {
-      if (this.designerApplySaveWatchers.get(key) === watcher) {
-        this.designerApplySaveWatchers.delete(key);
-      }
+      BridgeLanguageAndDesigner.removeWatcher(this.designerApplySaveWatchers, watcher);
     };
   }
 
@@ -479,6 +504,20 @@ export class BridgeLanguageAndDesigner {
     });
   }
 
+  private localOutlineFallback(model: monaco.editor.ITextModel | null): HostOutlinePayload | null {
+    if (!model || model.isDisposed()) {
+      return null;
+    }
+    const ranges = scanProceduresLines(model.getLineCount(), (line) => model.getLineContent(line));
+    const procedures: HostProcedure[] = ranges.map((range) => ({
+      name: range.name,
+      kind: range.kind,
+      line: range.header,
+      endLine: range.end,
+    }));
+    return { procedures, symbols: procedures, fallback: true };
+  }
+
   requestOutlineFull(module: string, project?: string): Promise<HostOutlinePayload | null> {
     // Held the same way the colouring is, and for the same measurement: a 7,200-procedure module
     // answers 343,317 characters, and the tree asked for it again on every activation.
@@ -511,9 +550,23 @@ export class BridgeLanguageAndDesigner {
           }),
       )
       .then((payload) => {
+        const currentModel = this.hooks.documents.get(module, project ?? null);
+        // Never leave an open module with zero procedures in Explorer when the host timed out,
+        // failed, or answered empty on a module whose live text clearly declares procedures (#562).
+        if (payload === null) {
+          return this.localOutlineFallback(currentModel);
+        }
+
+        if (payload.procedures.length === 0 && currentModel && !currentModel.isDisposed()) {
+          const local = this.localOutlineFallback(currentModel);
+          if (local && local.procedures.length > 0) {
+            return local;
+          }
+        }
+
         if (
           key &&
-          payload &&
+          !payload.fallback &&
           this.analysisEpoch === epoch &&
           (this.docAnalysisEpoch.get(docKey) ?? 0) === docEpoch
         ) {
@@ -556,6 +609,7 @@ export class BridgeLanguageAndDesigner {
     references: boolean,
     includeDeclaration = true,
     of?: DocumentId | null,
+    excludeReturnAssignments = false,
   ): Promise<HostLocation[]> {
     // NAMED, when the asker knows which module it means. Unnamed, the host answers for the
     // module it is showing, which is right for a key pressed in the focused editor and wrong for
@@ -568,7 +622,14 @@ export class BridgeLanguageAndDesigner {
       (id) =>
         this.hooks.transport.post(
           references
-            ? { type: "references", id, offset, includeDeclaration, ...named }
+            ? {
+                type: "references",
+                id,
+                offset,
+                includeDeclaration,
+                ...(excludeReturnAssignments ? { excludeReturnAssignments: true } : {}),
+                ...named,
+              }
             : { type: "definition", id, offset },
         ),
     );

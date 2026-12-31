@@ -76,7 +76,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         string? projectId = null
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -114,7 +114,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         string? projectId = null
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -144,7 +144,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         string? declareVariablePosition = null
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return [];
         }
@@ -184,7 +184,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -212,10 +212,11 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         int offset,
         bool references,
         bool includeDeclaration,
-        CancellationToken cancellation
+        CancellationToken cancellation,
+        bool excludeReturnAssignments = false
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return [];
         }
@@ -233,7 +234,8 @@ internal sealed partial class AnalysisService : IAsyncDisposable
                 home.ModuleType,
                 offset,
                 includeDeclaration,
-                cancellation
+                cancellation,
+                excludeReturnAssignments: excludeReturnAssignments
             )
             .ConfigureAwait(false);
 
@@ -250,10 +252,11 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         int offset,
         bool references,
         bool includeDeclaration,
-        CancellationToken cancellation
+        CancellationToken cancellation,
+        bool excludeReturnAssignments = false
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return [];
         }
@@ -271,7 +274,8 @@ internal sealed partial class AnalysisService : IAsyncDisposable
                 home.ModuleType,
                 offset,
                 includeDeclaration,
-                cancellation
+                cancellation,
+                excludeReturnAssignments: excludeReturnAssignments
             )
             .ConfigureAwait(false);
 
@@ -280,8 +284,9 @@ internal sealed partial class AnalysisService : IAsyncDisposable
 
     /// <summary>
     /// How many places in the workbook use the symbol at an offset of a named module, its
-    /// declaration aside. Null when there is no engine, no address for the module, or no answer,
-    /// which is a different fact from a symbol nothing uses.
+    /// declaration and self return-value slot assignments aside (#614). Null when there is no
+    /// engine, no address for the module, or no answer, which is a different fact from a symbol
+    /// nothing uses.
     /// </summary>
     public async Task<int?> CountReferencesAsync(
         string moduleName,
@@ -290,7 +295,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -309,7 +314,8 @@ internal sealed partial class AnalysisService : IAsyncDisposable
                 offset,
                 false,
                 cancellation,
-                waiting: false
+                waiting: false,
+                excludeReturnAssignments: true
             )
             .ConfigureAwait(false);
 
@@ -328,7 +334,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -358,7 +364,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -385,7 +391,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -413,7 +419,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -440,7 +446,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -469,7 +475,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -504,7 +510,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -532,7 +538,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -560,7 +566,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -590,7 +596,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         string? projectId = null
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -626,7 +632,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -655,7 +661,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -693,7 +699,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -731,7 +737,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -756,7 +762,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         string? moduleType = null
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -812,7 +818,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -975,7 +981,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         CancellationToken cancellation
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }
@@ -1018,6 +1024,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
             {
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 var snapshots = ProjectReader.ReadAll(_editor, generation);
+                var overlay = DeferredSourceOverlay;
                 clock.Stop();
                 long chars = 0;
                 var components = 0;
@@ -1026,9 +1033,17 @@ internal sealed partial class AnalysisService : IAsyncDisposable
                 {
                     components += snapshot.Modules.Length;
 
-                    foreach (var module in snapshot.Modules)
+                    for (var m = 0; m < snapshot.Modules.Length; m++)
                     {
-                        chars += module.Source.Length;
+                        var mod = snapshot.Modules[m];
+
+                        if (overlay?.Invoke(mod.ModuleName, snapshot.DisplayName) is { } deferredText)
+                        {
+                            mod = mod with { Source = deferredText };
+                            snapshot.Modules[m] = mod;
+                        }
+
+                        chars += mod.Source.Length;
                     }
                 }
 
@@ -1098,6 +1113,36 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         if (snapshots is null)
         {
             Log.Info($"engine: generation {generation} could not read the projects, pass abandoned");
+
+            // Under heavy startup load from another VBE add-in (such as Rubberduck parsing on the
+            // host STA thread), the initial host-thread snapshot can time out before any pass has
+            // ever succeeded. Schedule a bounded retry so References and Definitions recover (#576).
+            if (
+                !HasCompletedPass
+                && !_stoppingToken.IsCancellationRequested
+                && Interlocked.Increment(ref _abandonedInitialPasses) <= 3
+            )
+            {
+                var retryAttempt = Volatile.Read(ref _abandonedInitialPasses);
+                Log.Info($"engine: scheduling delayed initial pass retry {retryAttempt} of 3");
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task
+                            .Delay(3000, _stoppingToken)
+                            .ConfigureAwait(false);
+
+                        if (!HasCompletedPass && !_stoppingToken.IsCancellationRequested)
+                        {
+                            Reanalyse();
+                        }
+                    }
+
+                    catch (OperationCanceledException) { }
+                });
+            }
+
             return;
         }
 
@@ -1558,6 +1603,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         }
 
         Volatile.Write(ref _hasCompletedPass, 1);
+        Volatile.Write(ref _abandonedInitialPasses, 0);
 
         // After every project has been seeded, so the tokenizer's word lists describe them all.
         LanguageFactsReady?.Invoke([.. factTypes], [.. factProcedures]);
@@ -1858,7 +1904,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         string? projectId = null
     )
     {
-        if (_engine is not { IsRunning: true } engine)
+        if (RequireRunningEngine() is not { } engine)
         {
             return null;
         }

@@ -23,6 +23,254 @@ internal sealed partial class AddInSession
     /// show a surface the session decided to hide because no pane is visible.
     /// </summary>
     private bool _surfaceShown;
+    private bool _focusReclaimScheduled;
+    private long _lastFocusReclaimAtMs;
+    private nint _lastFocusReclaimedFrom;
+
+    /// <summary>
+    /// Records that Win32 keyboard focus legitimately entered XLIDE's WebView2 overlay so any
+    /// subsequent native VBE focus steal (for example rapid <c>F5</c>/<c>F8</c> stepping) can be
+    /// reclaimed immediately without waiting for cooldown.
+    /// </summary>
+    private void NoteSurfaceFocusConfirmed()
+    {
+        _lastFocusReclaimAtMs = 0;
+        _lastFocusReclaimedFrom = 0;
+    }
+
+    private long _holdGhostFocusReclaimUntilMs;
+
+    /// <summary>
+    /// Ensures VBE7's thread-local focus and active child window do not remain on an off-screen
+    /// ghosted Locals/Watches floating palette after a synthetic expander click when VBE is running
+    /// in the background, without calling <c>SetForegroundWindow</c> (#638).
+    /// </summary>
+    private unsafe void ReleaseGhostPaletteThreadFocus()
+    {
+        if (_stopped || _nativeVbeMode)
+        {
+            return;
+        }
+
+        Win32.GuiThreadInfo gui = default;
+        gui.Size = (uint)sizeof(Win32.GuiThreadInfo);
+        var hasGui = Win32.GetGUIThreadInfo(0, &gui);
+        var focused = hasGui && gui.HwndFocus != 0 ? gui.HwndFocus : Win32.GetFocus();
+        var active = hasGui ? gui.HwndActive : 0;
+
+        if (!IsGhostPaletteWindow(focused) && !IsGhostPaletteWindow(active))
+        {
+            return;
+        }
+
+        try
+        {
+            using var pane = _editor.GetObject("ActiveCodePane");
+            pane?.Invoke("Show");
+        }
+
+        catch
+        {
+            // Best-effort native pane activation underneath the covering surface.
+        }
+
+        if (_surfaceShown && _editorSurface is { IsReady: true, SurfaceWindow: var surfaceWindow and not 0 })
+        {
+            _ = Win32.SetFocus(surfaceWindow);
+        }
+    }
+
+    /// <summary>
+    /// Returns true when <paramref name="hwnd"/> is one of XLIDE's invisible off-screen ghosted
+    /// <c>VBFloatingPalette</c> windows (Locals or Watches) or a child control inside one. VBE7
+    /// programmatically activates the Watches floating palette when confirming Add Watch or Edit
+    /// Watch, which otherwise traps foreground and keyboard focus off-screen until the user clicks
+    /// back into XLIDE.
+    /// </summary>
+    private bool IsGhostPaletteWindow(nint hwnd) =>
+        hwnd != 0
+            && ((_localsPalette != 0 && (hwnd == _localsPalette || Win32.IsChild(_localsPalette, hwnd)))
+                || (_watchPalette != 0 && (hwnd == _watchPalette || Win32.IsChild(_watchPalette, hwnd))));
+
+    /// <summary>
+    /// Reacts to <c>EVENT_OBJECT_FOCUS</c> inside the host process: resets reclaim cooldown when
+    /// focus enters XLIDE's WebView2 overlay, and schedules immediate focus reclamation when VBE7
+    /// moves keyboard focus onto the covered native frame, a hidden child pane (<c>VbaWindow</c>,
+    /// <c>MDIClient</c>), or an invisible off-screen ghost palette while XLIDE is covering the canvas.
+    /// </summary>
+    private void OnProcessFocusMoved(nint focusedWindow)
+    {
+        if (focusedWindow == 0 || _stopped)
+        {
+            return;
+        }
+
+        var surfaceWindow = _editorSurface?.SurfaceWindow ?? 0;
+
+        if (surfaceWindow != 0 && (focusedWindow == surfaceWindow || Win32.IsChild(surfaceWindow, focusedWindow)))
+        {
+            NoteSurfaceFocusConfirmed();
+            return;
+        }
+
+        if (
+            (_frame != 0 && (focusedWindow == _frame || Win32.IsChild(_frame, focusedWindow)))
+            || IsGhostPaletteWindow(focusedWindow)
+        )
+        {
+            ScheduleReclaimStolenFocus();
+        }
+    }
+
+    /// <summary>
+    /// Queues a coalesced host-thread pass to return Win32 keyboard focus to XLIDE's WebView2
+    /// surface if VBE7 stole focus onto a covered native window. Never called synchronously inside
+    /// a WinEvent hook or frame subclass callback so WebView2 COM calls never re-enter VBE7's
+    /// window procedure.
+    /// </summary>
+    private void ScheduleReclaimStolenFocus()
+    {
+        if (
+            _stopped
+            || _nativeVbeMode
+            || !_surfaceShown
+            || _focusReclaimScheduled
+            || Environment.TickCount64 < _holdGhostFocusReclaimUntilMs
+        )
+        {
+            return;
+        }
+
+        var surface = _editorSurface;
+
+        if (surface is not { IsReady: true })
+        {
+            return;
+        }
+
+        _focusReclaimScheduled = true;
+
+        if (!surface.RunOnHostThread(() =>
+            {
+                _focusReclaimScheduled = false;
+                ReclaimStolenFocusIfNeeded();
+            }))
+        {
+            _focusReclaimScheduled = false;
+        }
+    }
+
+    /// <summary>
+    /// Returns Win32 keyboard focus to XLIDE's WebView2 surface when VBE7 has focused the covered
+    /// frame, a covered native child (such as <c>VbaWindow</c> on entering Break Mode, stepping,
+    /// leaving Break Mode, or returning from a native modal dialog), or an off-screen ghosted
+    /// floating palette (such as Watches after Add Watch). Leaves modal dialogs, UserForms,
+    /// system menus, resize drags, Native VBE Mode, and already-focused WebView2 controls untouched.
+    /// </summary>
+    private unsafe void ReclaimStolenFocusIfNeeded()
+    {
+        if (Environment.TickCount64 < _holdGhostFocusReclaimUntilMs)
+        {
+            return;
+        }
+
+        var surface = _editorSurface;
+        var surfaceWindow = surface?.SurfaceWindow ?? 0;
+        var frame = _frame;
+
+        if (surface is null || surfaceWindow == 0 || frame == 0)
+        {
+            return;
+        }
+
+        Win32.GuiThreadInfo gui = default;
+        gui.Size = (uint)sizeof(Win32.GuiThreadInfo);
+        var hasGui = Win32.GetGUIThreadInfo(0, &gui);
+        var inMenuOrMoveSize = hasGui
+            && ((gui.Flags
+                & (Win32.GuiInMoveSize | Win32.GuiInMenuMode | Win32.GuiSystemMenuMode | Win32.GuiPopupMenuMode))
+                != 0
+                || gui.HwndMenuOwner != 0
+                || gui.HwndMoveSize != 0);
+        var focused = hasGui && gui.HwndFocus != 0 ? gui.HwndFocus : Win32.GetFocus();
+
+        var focusInsideOverlay = focused != 0 && (focused == surfaceWindow || Win32.IsChild(surfaceWindow, focused));
+
+        if (focusInsideOverlay)
+        {
+            NoteSurfaceFocusConfirmed();
+            return;
+        }
+
+        var foreground = Win32.GetForegroundWindow();
+        var foregroundOnGhostPalette = IsGhostPaletteWindow(foreground);
+        var focusTrappedInFrame = focused == 0
+            || focused == frame
+            || Win32.IsChild(frame, focused)
+            || IsGhostPaletteWindow(focused)
+            || foregroundOnGhostPalette;
+        var trackedSource = focused != 0 ? focused : foreground;
+        var nowMs = Environment.TickCount64;
+        var snapshot = new Core.Editor.FocusReclaimSnapshot(
+            Stopped: _stopped,
+            NativeVbeMode: _nativeVbeMode,
+            SurfaceShown: _surfaceShown,
+            SurfaceReady: surface.IsReady,
+            FrameVisible: Win32.IsWindowVisible(frame),
+            FrameEnabled: Win32.IsWindowEnabled(frame),
+            FrameIsForeground: foreground == frame,
+            NativeUnlockActive: _nativeExplorerUnlockProject is not null,
+            NativeImmediateOpen: _nativeImmediateOpen,
+            SelectingCallStackFrame: _selectingCallStackFrame,
+            ProbingCallStack: CallStackReader.IsProbing,
+            ImmediateEvaluating: _immediateReader is { IsEvaluating: true },
+            CodePanesHeld: _codePanes is { IsHeld: true },
+            DesignerRunStanding: _designerRunStanding is not null,
+            InBreak: _inBreak,
+            InMenuOrMoveSize: inMenuOrMoveSize,
+            FocusInsideOverlay: false,
+            FocusTrappedInFrame: focusTrappedInFrame,
+            FocusedWindow: trackedSource,
+            NowMs: nowMs,
+            LastReclaimAtMs: _lastFocusReclaimAtMs,
+            LastReclaimedFrom: _lastFocusReclaimedFrom,
+            ForegroundOnGhostPalette: foregroundOnGhostPalette
+        );
+
+        if (!Core.Editor.FocusReclaimPolicy.ShouldReclaim(in snapshot))
+        {
+            if (
+                !_stopped
+                && !_nativeVbeMode
+                && _surfaceShown
+                && surface.IsReady
+                && !inMenuOrMoveSize
+                && (IsGhostPaletteWindow(focused) || (hasGui && IsGhostPaletteWindow(gui.HwndActive)))
+            )
+            {
+                // VBE is in the background while a ghost palette expander click left thread-local
+                // focus on the off-screen palette. Move thread focus back without SetForegroundWindow
+                // so the user's active desktop app is undisturbed and VBE7 does not eat StepInto (#638).
+                ReleaseGhostPaletteThreadFocus();
+            }
+
+            return;
+        }
+
+        _lastFocusReclaimAtMs = nowMs;
+        _lastFocusReclaimedFrom = trackedSource;
+        Log.Verbose(
+            $"focus: reclaiming keyboard focus from {(foregroundOnGhostPalette ? "ghost palette" : "covered")} "
+                + $"{Win32.ReadClassName(trackedSource)} {trackedSource:X} to surface"
+        );
+
+        if (foregroundOnGhostPalette)
+        {
+            Win32.SetForegroundWindow(frame);
+        }
+
+        surface.Focus();
+    }
 
     /// <summary>
     /// Where the surface goes inside the frame.
@@ -204,6 +452,7 @@ internal sealed partial class AddInSession
     private void RefreshSurfacePlacement()
     {
         var placementStarted = Environment.TickCount64;
+        using var activityScope = HostActivity.Enter("placement");
 
         if (_editorSurface is null || !_surfaceShown || _frame == 0 || _documentArea == 0)
         {
@@ -267,6 +516,10 @@ internal sealed partial class AddInSession
 
         _editorSurface.Follow(bounds, visible: true);
         _editorSurface.SetChrome(menuBar: covering);
+
+        // Keep ghosted Locals/Watches palettes off-screen after VBE7 shows or reactivates its
+        // frame so DWM never paints "(Not Responding)" Ghost overlays over the editor (#580).
+        KeepGhostPalettesOffScreen();
 
         // The canvas is purely xlide (developer, 2026-08-05), no exceptions: every native
         // window is a panel, a ghost, a palette of our own, or policed away. The cutout-hole

@@ -1,4 +1,5 @@
 import * as monaco from "monaco-editor/editor/editor.api.js";
+import { CommandsRegistry } from "monaco-editor/platform/commands/common/commands.js";
 import type { CodeTagItem } from "./codetags.js";
 import { DocumentStore, docKeyOf, isPowerQueryFace, type DocumentId } from "./documents.js";
 import { uiT } from "./i18n.js";
@@ -104,6 +105,7 @@ import type {
   SetTestsState,
   TestRow,
 } from "./bridgeTypes.js";
+import type { BreakpointEntry, BreakpointRule } from "./breakpoints.js";
 import { BridgeDebugger } from "./bridge/debugging.js";
 import { BridgeDocumentSync } from "./bridge/documents.js";
 import {
@@ -157,12 +159,48 @@ export class EditorBridge {
         module: string,
         lines: number[],
         model: monaco.editor.ITextModel | null,
+        lineShifts?: ReadonlyMap<number, number>,
       ) => void)
     | null = null;
+
+  /** Fired when live model edits shift tracked breakpoint decorations (including muted ones). */
+  breakpointLinesShifted:
+    | ((
+        project: string | null,
+        module: string,
+        model: monaco.editor.ITextModel,
+        lineShifts: ReadonlyMap<number, number>,
+      ) => void)
+    | null = null;
+
+  /** Fired when an unsaved project is saved under a new file name (Save As, #658). */
+  projectRenamed: ((oldProject: string, newProject: string) => void) | null = null;
+
+  /** Fired when `setModules` updates the host-active document (#637). */
+  hostActiveChanged: ((active: DocumentId | null) => void) | null = null;
+
+  /** Fired when all breakpoints across the session are cleared. */
+  breakpointsClearedAll: (() => void) | null = null;
+
+  /** Fired when the user toggles a single breakpoint's enabled/disabled state. */
+  toggleBreakpointEnabledRequested:
+    ((project: string | null, module: string, line: number) => void) | null = null;
+
+  /** Fired when the user toggles Disable All / Enable All across tracked breakpoints. */
+  toggleAllBreakpointsEnabledRequested: (() => void) | null = null;
+
+  /** Queries current tracked breakpoint counts for margin menus. */
+  breakpointSummaryLookup: (() => { total: number; anyEnabled: boolean }) | null = null;
+
+  /** Steps caret/tab to the next (`1`) or previous (`-1`) tracked breakpoint. */
+  stepBreakpointRequested: ((direction: 1 | -1) => void) | null = null;
 
   /** Break-mode context updated; the Call Stack pane updates its active frame. */
   breakContextChanged:
     ((stopped: boolean, context: string | null, line: number | null) => void) | null = null;
+
+  /** Fired when an execution command resumes or steps out of the current paused statement. */
+  executionStepped: (() => void) | null = null;
 
   /** Host-pushed full native Call Stack snapshot (#560). */
   callStackChanged:
@@ -208,6 +246,9 @@ export class EditorBridge {
   /** Called when the host's Ctrl+S asks an active Power Query code tab to apply its draft before saving. */
   powerQueryApplySaveRequested: ((queryName: string, project: string | null) => void) | undefined;
 
+  /** Called when the host's Ctrl+S asks the page to format the active VBA module before saving (#570). */
+  formatBeforeSaveRequested: ((moduleName: string, project: string | null) => void) | undefined;
+
   /** Called when the user edits a Power Query M code tab model. */
   onPowerQueryTextChanged:
     | ((queryName: string, project: string | null, model: monaco.editor.ITextModel) => void)
@@ -230,6 +271,7 @@ export class EditorBridge {
 
   private engineReadyNotified = false;
   private analysisStatusState: AnalysisStatus = "ready";
+  private analysisStatusDetailState: string | null = null;
 
   /** Whether the host has been told a theme yet: the first one goes whether or not it moved. */
   private themeReported = false;
@@ -268,15 +310,26 @@ export class EditorBridge {
       getWorkspace: () => this.workspace,
       activeEditor: () => this.ed(),
       hostActiveModel: () => this.hostActiveModel(),
+      hostActiveCodeModel: () => this.hostActiveCodeModel(),
+      hostActiveDocument: () => this.hostActive,
+      resolveModel: (module, project) => this.documents.get(module, project),
+      getModelModuleName: (model) => this.documents.idOf(model)?.module ?? null,
       onSelectionChanged: () => this.announceCaret(true),
       runCommand: (command) => this.runCommand(command),
-      onBreakpointsChanged: (lines, model) => {
-        if (this.hostActive) {
-          this.breakpointsChanged?.(this.hostActive.project, this.hostActive.module, lines, model);
-        }
+      onBreakpointsChanged: (project, module, lines, model, lineShifts) => {
+        this.breakpointsChanged?.(project, module, lines, model, lineShifts);
+      },
+      onModelBreakpointLinesShifted: (project, module, model, lineShifts) => {
+        this.breakpointLinesShifted?.(project, module, model, lineShifts);
+      },
+      onBreakpointsClearedAll: () => {
+        this.breakpointsClearedAll?.();
       },
       onBreakContextChanged: (stopped, context, line) => {
         this.breakContextChanged?.(stopped, context, line);
+      },
+      onExecutionStepped: () => {
+        this.executionStepped?.();
       },
     });
 
@@ -287,16 +340,20 @@ export class EditorBridge {
       getWorkspace: () => this.workspace,
       activeEditor: () => this.ed(),
       trace: (text) => this.trace(text),
-      onModelAdopted: (id, model) => this.refactorings.noteModelAdopted(id, model),
+      onModelAdopted: (id, model) => {
+        this.refactorings.noteModelAdopted(id, model);
+        this.debug.refreshBreakpointDecorations();
+      },
       onDocumentTextChanged: (module, project) => this.onDocumentTextChanged?.(module, project),
       onPowerQueryTextChanged: (queryName, project, model) =>
         this.onPowerQueryTextChanged?.(queryName, project, model),
+      onModelLinesChanged: (id, model) => this.debug.onModelContentChanged(id, model),
       onClearAll: () => {
         this.lang.clearCaches();
         this.refactorings.clearUndoable();
+        this.hostActive = null;
         this.debug.setCurrentLine(null);
         this.debug.setBreakpoints([]);
-        this.hostActive = null;
       },
     });
 
@@ -315,26 +372,45 @@ export class EditorBridge {
       adoptLines: (moduleName, project, seq, lines) =>
         this.docSync.adoptLines(moduleName, project, seq, lines),
       clearDocuments: () => this.docSync.clearDocuments(),
+      renameProject: (oldProject, newProject) => {
+        this.documents.renameProject(oldProject, newProject);
+        this.docSync.renameProject(oldProject, newProject);
+        this.lang.renameProject(oldProject, newProject);
+        this.debug.renameProject(oldProject, newProject);
+        if (
+          this.hostActive &&
+          (this.hostActive.project ?? "").toLowerCase() === oldProject.trim().toLowerCase()
+        ) {
+          this.hostActive = { ...this.hostActive, project: newProject.trim() };
+        }
+        this.projectRenamed?.(oldProject, newProject);
+        this.workspace?.renameProject(oldProject, newProject);
+      },
       syncDocument: (moduleName, project, text) =>
         this.docSync.syncDocument(moduleName, project, text),
       clearStubReveal: () => this.docSync.clearStubReveal(),
       consumeStubReveal: (module) => this.docSync.consumeStubReveal(module),
       setPendingCaret: (caret) => this.docSync.setPendingCaret(caret),
       applyPendingCaret: () => this.docSync.applyPendingCaret(),
-      navigate: (module, line, column, selectLine, project) =>
-        this.docSync.navigate(module, line, column, selectLine, project),
+      navigate: (module, line, column, selectLine, project, endColumn) =>
+        this.docSync.navigate(module, line, column, selectLine, project, endColumn),
       runEditorCommand: (id) => this.runEditorCommand(id),
       runCommand: (command) => this.runCommand(command),
       setHostActive: (active, revision) => {
         this.hostActive = active;
         this.modulesRevision = revision;
+        this.debug.onHostActiveChanged();
+        this.hostActiveChanged?.(active);
       },
-      setAnalysisStatus: (status) => {
+      setAnalysisStatus: (status, detail) => {
         const previous = this.analysisStatusState;
+        const normalizedDetail = detail?.trim() ? detail.trim() : null;
         this.analysisStatusState = status;
-        this.shell?.setAnalysisStatus(status);
+        this.analysisStatusDetailState = status === "unavailable" ? normalizedDetail : null;
+        this.shell?.setAnalysisStatus(status, this.analysisStatusDetailState ?? undefined);
         if (status === "ready" && previous !== "ready") {
           this.lang.onAnalysisMoved();
+          this.shell?.refreshExplorerOutline(undefined, undefined, true);
         }
       },
       setDiagnostics: (moduleName, project, markers) =>
@@ -343,7 +419,7 @@ export class EditorBridge {
       scheduleSemanticsMoved: () => this.lang.scheduleSemanticsMoved(),
       onAnalysisMoved: () => this.lang.onAnalysisMoved(),
       setCurrentLine: (line) => this.debug.setCurrentLine(line),
-      setBreakpoints: (lines) => this.debug.setBreakpoints(lines),
+      setBreakpoints: (lines, target) => this.debug.setBreakpoints(lines, target),
       dispatchFormMarkup: (moduleName, project, payload) =>
         this.lang.dispatchFormMarkup(moduleName, project, payload),
       dispatchFormMarkupApplied: (moduleName, project, outcome) =>
@@ -359,17 +435,22 @@ export class EditorBridge {
       onPowerQueryStamped: (stamp) => this.powerQueryStamped?.(stamp),
       onPowerQueryApplySave: (queryName, project) =>
         this.powerQueryApplySaveRequested?.(queryName, project),
+      onFormatBeforeSave: (moduleName, project) =>
+        this.formatBeforeSaveRequested?.(moduleName, project),
       notifyEngineReady: () => {
         if (!this.engineReadyNotified) {
           this.engineReadyNotified = true;
+          this.shell?.refreshExplorerOutline(undefined, undefined, true);
           this.onEngineReady?.();
         }
       },
       setLocals: (stopped, context, rows) => this.debug.setLocals(stopped, context, rows),
       setCallStack: (stopped, frames, activeIndex, fullChain) => {
+        this.debug.setCallStack(stopped, frames, activeIndex);
         this.callStackChanged?.(stopped, frames, activeIndex, fullChain);
       },
-      setDebugState: (mode) => this.debug.setDebugState(mode),
+      setDebugState: (mode, pendingEdits, blockingModule, blockingReason) =>
+        this.debug.setDebugState(mode, pendingEdits, blockingModule, blockingReason),
       setTests: (state, rows) => {
         this.testRows = rows;
         this.testsChanged?.(state);
@@ -405,6 +486,11 @@ export class EditorBridge {
 
   start(timings?: BootTimings): void {
     this.transport.post(timings ? { type: "ready", timings } : { type: "ready" });
+  }
+
+  /** Asks the host to review pending Break-Mode edits that require Reset (#607). */
+  reviewBreakEdit(): void {
+    this.transport.post({ type: "reviewBreakEdit" });
   }
 
   /** Asks the host to show a module. The tree names the project it means; a tab cannot yet.
@@ -563,8 +649,9 @@ export class EditorBridge {
     column: number,
     selectLine = false,
     project?: string,
+    endColumn?: number,
   ): void {
-    this.docSync.navigate(module, line, column, selectLine, project);
+    this.docSync.navigate(module, line, column, selectLine, project, endColumn);
   }
 
   expectStubReveal(module: string, project: string | null): void {
@@ -711,6 +798,85 @@ export class EditorBridge {
     this.transport.post({ type: "breakpointToggleRequested", line });
   }
 
+  /** Toggles a breakpoint on `model` at `line`, deferring cleanly if `model` is activating in a split pane. */
+  toggleBreakpointForModel(model: monaco.editor.ITextModel, line: number): void {
+    this.debug.toggleBreakpointOnModel(model, line);
+  }
+
+  /** True when `line` on the current host-active module carries a breakpoint. */
+  hasBreakpointOnLine(line: number): boolean {
+    return this.debug.hasBreakpointOnLine(line);
+  }
+
+  /** True when `line` on `model` currently carries a live breakpoint decoration. */
+  hasBreakpointOnModelLine(model: monaco.editor.ITextModel | null, line: number): boolean {
+    return this.debug.hasBreakpointOnModelLine(model, line);
+  }
+
+  /** True when `line` on `model` carries an enabled (armed) breakpoint rather than a muted one. */
+  isBreakpointEnabledOnModelLine(model: monaco.editor.ITextModel | null, line: number): boolean {
+    return this.debug.isBreakpointEnabledOnModelLine(model, line);
+  }
+
+  /** Disarms all native VBE breakpoints in one shot while keeping muted entries in `BreakpointStore`. */
+  disarmAllHostBreakpointsForMute(): void {
+    this.debug.disarmAllHostBreakpointsForMute();
+  }
+
+  /** Toggles Enabled <-> Disabled (muted) on an existing breakpoint. */
+  toggleBreakpointEnabled(project: string | null, module: string, line: number): void {
+    this.toggleBreakpointEnabledRequested?.(project, module, line);
+  }
+
+  /** Toggles Disable All <-> Enable All across tracked breakpoints. */
+  toggleAllBreakpointsEnabled(): void {
+    this.toggleAllBreakpointsEnabledRequested?.();
+  }
+
+  /** Returns summary counts of tracked breakpoints for context menus. */
+  breakpointSummary(): { total: number; anyEnabled: boolean } {
+    return this.breakpointSummaryLookup?.() ?? { total: 0, anyEnabled: false };
+  }
+
+  /** Navigates to the next (`1`) or previous (`-1`) tracked breakpoint across modules. */
+  stepBreakpoint(direction: 1 | -1): void {
+    this.stepBreakpointRequested?.(direction);
+  }
+
+  /** Wires conditional/logpoint rule lookup and modal opener into gutter decorations (#637). */
+  setBreakpointRuleHandlers(
+    lookup: (project: string | null, module: string, line: number) => BreakpointRule | null,
+    editRule: (
+      project: string | null,
+      module: string,
+      line: number,
+      initialFocus?: "condition" | "hitCount" | "logMessage",
+    ) => void,
+    linesLookup?: (project: string | null, module: string) => readonly number[],
+    extras?: {
+      entriesLookup?: (project: string | null, module: string) => readonly BreakpointEntry[];
+      toggleEnabled?: (project: string | null, module: string, line: number) => void;
+      removeDisabled?: (project: string | null, module: string, line: number) => void;
+    },
+  ): void {
+    this.debug.setRuleHandlers(lookup, editRule, linesLookup, extras);
+  }
+
+  /** Opens the Condition / Hit Count / Logpoint modal for `(project, module, line)`. */
+  openBreakpointRuleEditor(
+    project: string | null,
+    module: string,
+    line: number,
+    initialFocus?: "condition" | "hitCount" | "logMessage",
+  ): void {
+    this.debug.openRuleEditor(project, module, line, initialFocus);
+  }
+
+  /** Re-applies active breakpoint decorations after a rule change or locale change. */
+  refreshBreakpointDecorations(): void {
+    this.debug.refreshBreakpointDecorations();
+  }
+
   /** Tells the host the developer is back in the editor: a sheet tab renamed meanwhile shows (#98). */
   surfaceFocused(): void {
     this.transport.post({ type: "surfaceFocused" });
@@ -780,8 +946,15 @@ export class EditorBridge {
     references: boolean,
     includeDeclaration = true,
     of?: DocumentId | null,
+    excludeReturnAssignments = false,
   ): Promise<HostLocation[]> {
-    return this.lang.requestNavigation(offset, references, includeDeclaration, of);
+    return this.lang.requestNavigation(
+      offset,
+      references,
+      includeDeclaration,
+      of,
+      excludeReturnAssignments,
+    );
   }
 
   requestReferenceCount(model: monaco.editor.ITextModel, offset: number): Promise<number | null> {
@@ -985,8 +1158,9 @@ export class EditorBridge {
   localValue(
     model: monaco.editor.ITextModel,
     name: string,
+    lineNumber?: number,
   ): { value: string; kind: string } | null {
-    return this.debug.localValue(model, name);
+    return this.debug.localValue(model, name, lineNumber);
   }
 
   modelForLocation(location: HostLocation): monaco.editor.ITextModel | null {
@@ -1004,6 +1178,25 @@ export class EditorBridge {
 
   runCommand(command: CommandRef): void {
     if (command.target === "host") {
+      if (command.id === "toggleBreakpoint") {
+        const model = this.hostActiveCodeModel();
+        const ed = this.ed();
+        const pos = ed?.getPosition();
+        if (
+          model &&
+          pos &&
+          ed?.getModel() === model &&
+          this.debug.hasBreakpointOnModelLine(model, pos.lineNumber) &&
+          !this.debug.isBreakpointEnabledOnModelLine(model, pos.lineNumber)
+        ) {
+          this.debug.toggleBreakpointOnModel(model, pos.lineNumber);
+          return;
+        }
+      }
+      if (command.id === "clearAllBreakpoints") {
+        this.breakpointsClearedAll?.();
+      }
+      this.debug.noteExecutionCommand(command.id);
       this.transport.post({
         type: "command",
         name: command.id,
@@ -1075,6 +1268,18 @@ export class EditorBridge {
     preserveCase: boolean,
     scope: string,
     replacement: string,
+    targets?: readonly {
+      project?: string | undefined;
+      module: string;
+      line: number;
+      column: number;
+    }[],
+    excludeTargets?: readonly {
+      project?: string | undefined;
+      module: string;
+      line: number;
+      column: number;
+    }[],
   ): number {
     const id = this.nextSearchId++;
     this.transport.post({
@@ -1088,6 +1293,45 @@ export class EditorBridge {
       preserveCase,
       scope,
       replacement,
+      ...(targets ? { targets } : {}),
+      ...(excludeTargets ? { excludeTargets } : {}),
+    });
+    return id;
+  }
+
+  /** Sends a single-match replace in Project or All scope; answers with that module's updated matches. */
+  requestReplaceMatch(
+    query: string,
+    matchCase: boolean,
+    wholeWord: boolean,
+    regex: boolean,
+    codeOnly: boolean,
+    preserveCase: boolean,
+    scope: string,
+    replacement: string,
+    target: {
+      project?: string | undefined;
+      module: string;
+      line: number;
+      column: number;
+    },
+  ): number {
+    const id = this.nextSearchId++;
+    this.transport.post({
+      type: "replaceMatch",
+      id,
+      query,
+      matchCase,
+      wholeWord,
+      regex,
+      codeOnly,
+      preserveCase,
+      scope,
+      replacement,
+      targetModule: target.module,
+      ...(target.project ? { targetProject: target.project } : {}),
+      targetLine: target.line,
+      targetColumn: target.column,
     });
     return id;
   }
@@ -1096,51 +1340,51 @@ export class EditorBridge {
     this.transport.post({ type: "trace", text });
   }
 
-  private runEditorCommand(id: string): void {
-    this.trace(`editorCommand ${id}`);
+  private runEditorCommand(rawId: string): void {
+    this.trace(`editorCommand ${rawId}`);
 
-    if (id === "xlide.openSettings") {
+    if (rawId === "xlide.openSettings") {
       this.openSettings?.();
       return;
     }
 
-    if (id === "xlide.panel.immediate") {
+    if (rawId === "xlide.panel.immediate") {
       this.shell?.toggleImmediateFocus();
       return;
     }
 
-    if (id === "xlide.panel.locals") {
+    if (rawId === "xlide.panel.locals") {
       this.shell?.showLocalsPanel();
       return;
     }
 
-    if (id === "xlide.panel.properties") {
+    if (rawId === "xlide.panel.properties") {
       this.shell?.revealProperties();
       return;
     }
 
-    if (id === "xlide.panel.explorer") {
+    if (rawId === "xlide.panel.explorer") {
       this.shell?.showExplorer();
       return;
     }
 
-    if (id === "xlide.tab.close") {
+    if (rawId === "xlide.tab.close") {
       this.workspace?.closeActive();
       return;
     }
 
-    if (id === "xlide.tab.next" || id === "xlide.tab.previous") {
-      const target = this.workspace?.cycleTab(id === "xlide.tab.next" ? 1 : -1);
+    if (rawId === "xlide.tab.next" || rawId === "xlide.tab.previous") {
+      const target = this.workspace?.cycleTab(rawId === "xlide.tab.next" ? 1 : -1);
       this.trace(`cycle -> ${target ?? "(nothing)"}`);
       return;
     }
 
-    if (id === "xlide.split.right" || id === "xlide.split.down") {
-      this.workspace?.splitActive(id === "xlide.split.right" ? "right" : "down");
+    if (rawId === "xlide.split.right" || rawId === "xlide.split.down") {
+      this.workspace?.splitActive(rawId === "xlide.split.right" ? "right" : "down");
       return;
     }
 
-    if ((id === "undo" || id === "redo") && this.workspace?.runActiveDesignerCommand(id)) {
+    if ((rawId === "undo" || rawId === "redo") && this.workspace?.runActiveDesignerCommand(rawId)) {
       return;
     }
 
@@ -1153,17 +1397,34 @@ export class EditorBridge {
     // that does not have it, and the ones that open a widget put it somewhere the developer cannot type.
     editor.focus();
 
-    if (id === "undo") {
+    if (rawId === "undo") {
       this.undoOnSurface(editor);
       return;
     }
 
-    if (id === "redo") {
-      editor.trigger("xlide", id, null);
+    if (rawId === "redo") {
+      editor.trigger("xlide", rawId, null);
       return;
     }
 
-    editor.getAction(id)?.run();
+    const activeDoc = this.workspace?.activeDocument() ?? null;
+    const isCodeOrPq = activeDoc === null || !activeDoc.face || isPowerQueryFace(activeDoc);
+    const id =
+      isCodeOrPq && rawId === "actions.find"
+        ? "xlide.search.open"
+        : isCodeOrPq && rawId === "editor.action.startFindReplaceAction"
+          ? "xlide.search.replace"
+          : rawId;
+
+    const action = editor.getAction(id);
+    if (action) {
+      void action.run();
+      return;
+    }
+
+    if (CommandsRegistry.getCommand(id)) {
+      editor.trigger("xlide", id, null);
+    }
   }
 
   modelCensus(): { models: number; documents: number } {
@@ -1187,11 +1448,28 @@ export class EditorBridge {
     return this.analysisStatusState;
   }
 
+  /** Technical diagnostic detail when the analysis engine failed to start (#576). */
+  analysisStatusDetail(): string | null {
+    return this.analysisStatusDetailState;
+  }
+
   /** The host-active document's model, which is what engine answers are computed against. */
   hostActiveModel(): monaco.editor.ITextModel | null {
     return this.hostActive && !isPowerQueryFace(this.hostActive)
       ? this.documents.get(this.hostActive.module, this.hostActive.project)
       : null;
+  }
+
+  /** The host-active live VBA code face model (null when a designer, history, or PQ tab holds focus). */
+  hostActiveCodeModel(): monaco.editor.ITextModel | null {
+    return this.hostActive && !this.hostActive.face
+      ? this.documents.get(this.hostActive.module, this.hostActive.project)
+      : null;
+  }
+
+  /** Known host-armed breakpoint lines most recently reported for `(project, module)`. */
+  activeHostBreakpointLines(project: string | null, module: string): readonly number[] {
+    return this.debug.activeBreakpointLinesFor(project, module);
   }
 
   traceNotHostActive(feature: string, model: monaco.editor.ITextModel): void {

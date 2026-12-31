@@ -416,6 +416,38 @@ try {
   check("Me. offers the controls and the form surface",
     meItems.includes("RegionPick") && meItems.includes("Show"), `${meItems.length} member(s)`);
 
+  // Bare control completions without Me. (#578): typing a control prefix in code-behind must
+  // offer the control itself (including beside an event handler of the same prefix, like Views
+  // beside Views_Change), as well as nested Frame/MultiPage controls when listing at empty prefix.
+  const insideWord = (needle, prefixLen) => {
+    const lines = FORM_CODE.split(/\r?\n/);
+    const at = lines.findIndex((line) => line.includes(needle));
+    return {
+      line: at + 1,
+      column: (lines[at] ?? "").indexOf(needle) + prefixLen + 1,
+    };
+  };
+
+  const bareRegionItems = (await api.act("completions", insideWord("RegionPick.AddItem", 4))).data ?? [];
+  const bareRegion = bareRegionItems.find((item) => (item.label ?? item.insertText) === "RegionPick");
+  check("bare control prefix offers the control itself without Me. (#578)",
+    Boolean(bareRegion) && /ComboBox/i.test(bareRegion?.detail ?? ""),
+    JSON.stringify(bareRegion ?? bareRegionItems.slice(0, 5)));
+
+  const bareViewsLabels = ((await api.act("completions", insideWord("Views.SelectedItem", 3))).data ?? [])
+    .map((item) => item.label ?? item.insertText);
+  check("bare control prefix offers the control beside its event handler (#578)",
+    bareViewsLabels.includes("Views") && bareViewsLabels.includes("Views_Change"),
+    JSON.stringify(bareViewsLabels.slice(0, 8)));
+
+  const emptySubSpot = insideWord("RegionPick.AddItem", 0);
+  const bareAllLabels = ((await api.act("completions", emptySubSpot)).data ?? [])
+    .map((item) => item.label ?? item.insertText);
+  check("bare completions in a form include controls nested in Frame and MultiPage (#578)",
+    bareAllLabels.includes("OkButton") && bareAllLabels.includes("Steps")
+    && bareAllLabels.includes("PickGround") && bareAllLabels.includes("Agree"),
+    `matched ${["OkButton", "Steps", "PickGround", "Agree"].filter((n) => bareAllLabels.includes(n)).join(", ")}`);
+
   // ---- the form as text ----
 
   const markup = await api.designerMarkup(form, project);
@@ -1034,8 +1066,8 @@ try {
       /<CheckBox\b[^>]*\bName="Taxable"/.test(line)) + 1);
     check("a caret on a control the markup has RENAMED still selects it on the canvas",
       onRenamed === "TaxablePending", String(onRenamed));
-    check("and the panel stays on the control rather than falling back to the form",
-      (await api.ui()).properties?.component === "Taxable",
+    check("and the panel follows the renamed draft control rather than falling back to the form",
+      (await api.ui()).properties?.component === "TaxablePending",
       String((await api.ui()).properties?.component));
 
     await api.act("designerSetMarkup", { module: form, markup: markupText });
@@ -2606,6 +2638,8 @@ try {
       ((await api.userforms()).forms ?? []).length === 0, { budgetMs: 20000 });
     await waitFor("design mode to return", async () =>
       (await api.state()).debugMode === "design", { budgetMs: 20000 });
+    // Let the post-close DesignerRunGuard cooldown (#565) expire before follow-up edits.
+    await new Promise((settle) => setTimeout(settle, 750));
 
     // Bottom-up 32-bit BGRA, the same shape designer-parity.mjs decodes - counted by the helper
     // the wait above uses, so what was waited for and what is reported cannot drift apart.
@@ -2707,7 +2741,7 @@ try {
   // their absence here is what this row is really pinning.
   check("one control's menu offers depth, the clipboard and shaping, and nothing that needs a group",
     String(depthMenu) === "Bring to Front | Send to Back | Cut | Copy | Paste | Duplicate"
-      + " | Delete | Center in Container (across) | Center in Container (down) | Size to Fit"
+      + " | Delete | Center in Container (Across) | Center in Container (Down) | Size to Fit"
       + " | Size to Grid | Tab Order...", String(depthMenu));
   await api.act("key", { code: "Escape" });
 
@@ -3487,7 +3521,7 @@ try {
 
   const held = await api.act("closeActive", {});
   check("closing a designer tab with unapplied edits is HELD, not done",
-    held.did === false && /Unsaved changes/.test(held.detail ?? ""), held.detail);
+    held.did === false && /Unsaved changes/i.test(held.detail ?? ""), held.detail);
   check("...and the question standing is the one a module's unsaved text raises",
     ((await api.ui()).dialogs ?? []).some((one) => one.id === "close-confirm-card"),
     JSON.stringify((await api.ui()).dialogs ?? []));

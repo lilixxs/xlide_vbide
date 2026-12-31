@@ -56,6 +56,7 @@ export interface ProblemsPanelHandlers {
   suppressFinding(module: string, project: string | null, line: number, code: string): void;
   canTurnOffRule(code: string): boolean;
   turnOffRule(code: string): void;
+  formatRuleLabel?(code: string): string;
   openAnalysisRules(focusCode?: string): void;
   reanalyse(): void;
   unignoreProject(project: string): void;
@@ -91,6 +92,7 @@ export class ProblemsPanel {
   private findingsRevision = 0;
   private projectsRevision = 0;
   private analysisStatus: AnalysisStatus = "ready";
+  private analysisStatusDetail: string | null = null;
   private readonly refreshButton: HTMLButtonElement;
   private cachedScopesKey: string | null = null;
   /** What the panel was last built from, so an identical publish does not rebuild it. */
@@ -305,16 +307,18 @@ export class ProblemsPanel {
             // finding is left out rather than shown disabled. The directive rule's own findings take
             // no suppression comment, and a rule the analyzer will not allow off has no machine-wide
             // switch to offer - the dialog's Always-on section is where that fact lives.
+            const ruleLabel = this.handlers.formatRuleLabel?.(code) ?? code;
+
             if (this.handlers.canSuppressRule(code)) {
               items.push({
-                label: uiT("ui.vbide.problems.suppressInlineMenu", { code }),
+                label: uiT("ui.vbide.problems.suppressInlineMenu", { code: ruleLabel }),
                 run: () => this.handlers.suppressFinding(module, project, line, code),
               });
             }
 
             if (this.handlers.canTurnOffRule(code)) {
               items.push({
-                label: uiT("ui.vbide.problems.turnOffRuleMenu", { code }),
+                label: uiT("ui.vbide.problems.turnOffRuleMenu", { code: ruleLabel }),
                 run: () => this.handlers.turnOffRule(code),
               });
             }
@@ -418,6 +422,40 @@ export class ProblemsPanel {
     this.render();
   }
 
+  /** Migrates active scope filter and standing findings when a project is saved under a new name. */
+  renameProject(oldProject: string, newProject: string): void {
+    const oldLow = oldProject.trim().toLowerCase();
+    const nextTrimmed = newProject.trim();
+    const nextLow = nextTrimmed.toLowerCase();
+    if (!oldLow || !nextLow || oldLow === nextLow) {
+      return;
+    }
+
+    let movedFindings = false;
+    const renameList = (items: ShellFinding[]): ShellFinding[] =>
+      items.map((finding) => {
+        if ((finding.project ?? "").toLowerCase() === oldLow) {
+          movedFindings = true;
+          return { ...finding, project: nextTrimmed };
+        }
+        return finding;
+      });
+    this.vbaFindings = renameList(this.vbaFindings);
+    this.pqFindings = renameList(this.pqFindings);
+    if (movedFindings) {
+      this.findings =
+        this.pqFindings.length === 0 ? this.vbaFindings : [...this.vbaFindings, ...this.pqFindings];
+      this.findingsRevision += 1;
+    }
+    if (this.activeModuleProject && this.activeModuleProject.toLowerCase() === oldLow) {
+      this.activeModuleProject = nextTrimmed;
+    }
+    this.scope.renameProject(oldProject, newProject);
+    this.cachedScopesKey = null;
+    this.lastPanelKey = null;
+    this.render();
+  }
+
   /** Replaces the VBA host findings, merging with live Power Query M diagnostics. */
   setFindings(findings: ShellFinding[]): void {
     this.vbaFindings = findings;
@@ -430,12 +468,14 @@ export class ProblemsPanel {
     this.applyMergedFindings();
   }
 
-  /** Updates engine availability status so Problems never mistakes an offline engine for clean code (#567). */
-  setAnalysisStatus(status: AnalysisStatus): void {
-    if (this.analysisStatus === status) {
+  /** Updates engine availability status so Problems never mistakes an offline engine for clean code (#567, #576). */
+  setAnalysisStatus(status: AnalysisStatus, detail?: string): void {
+    const normalizedDetail = status === "unavailable" && detail?.trim() ? detail.trim() : null;
+    if (this.analysisStatus === status && this.analysisStatusDetail === normalizedDetail) {
       return;
     }
     this.analysisStatus = status;
+    this.analysisStatusDetail = normalizedDetail;
     this.render();
   }
 
@@ -568,6 +608,7 @@ export class ProblemsPanel {
       this.findingsRevision,
       this.projectsRevision,
       this.analysisStatus,
+      this.analysisStatusDetail ?? "",
       this.activeModuleProject ?? "",
       this.severityFilters,
       this.filterText,
@@ -703,7 +744,16 @@ export class ProblemsPanel {
     );
 
     if (sorted.length === 0) {
-      this.listElement.replaceChildren(this.emptyPanel(inScope.length));
+      if (inScope.length > 0) {
+        const banner = this.analysisStatusBanner(true);
+        if (banner) {
+          this.listElement.replaceChildren(banner, this.emptyPanel(inScope.length));
+        } else {
+          this.listElement.replaceChildren(this.emptyPanel(inScope.length));
+        }
+      } else {
+        this.listElement.replaceChildren(this.emptyPanel(inScope.length));
+      }
       this.publishProblemCounts();
       return;
     }
@@ -729,6 +779,13 @@ export class ProblemsPanel {
     // the worst of them and says plainly how many it is not drawing.
     const drawn = sorted.slice(0, PROBLEMS_DRAWN_AT_MOST);
     const fragment = document.createDocumentFragment();
+
+    // Keep the offline/restarting notice and Retry Analysis action visible even when stale rows
+    // from an earlier pass are still on screen (#576).
+    const statusBanner = this.analysisStatusBanner(true);
+    if (statusBanner) {
+      fragment.appendChild(statusBanner);
+    }
 
     for (const finding of drawn) {
       const collides = (findingHomes.get(finding.module.toLowerCase())?.size ?? 0) > 1;
@@ -809,6 +866,37 @@ export class ProblemsPanel {
   }
 
   /**
+   * Builds the engine lifecycle notice (and Retry Analysis button when unavailable) for both the
+   * empty state and the top of a stale findings list (#567, #576).
+   */
+  private analysisStatusBanner(banner: boolean): HTMLElement | null {
+    if (this.analysisStatus === "starting" || this.analysisStatus === "restarting") {
+      return createPanelEmpty(
+        uiT(
+          this.analysisStatus === "restarting"
+            ? "ui.vbide.problems.engineRestarting"
+            : "ui.vbide.problems.engineStarting",
+        ),
+        undefined,
+        { banner },
+      );
+    }
+    if (this.analysisStatus === "unavailable") {
+      const base = uiT("ui.vbide.problems.engineUnavailable");
+      const message = this.analysisStatusDetail ? `${base} (${this.analysisStatusDetail})` : base;
+      return createPanelEmpty(
+        message,
+        {
+          label: uiT("ui.vbide.problems.retryAnalysis"),
+          onClick: () => this.handlers.reanalyse(),
+        },
+        { banner },
+      );
+    }
+    return null;
+  }
+
+  /**
    * What the list says when it has no rows to show. An empty pane with no cause reads as a
    * broken pane, and each of the three ways to arrive here has a different answer: nothing is
    * wrong anywhere, nothing is wrong HERE while something is wrong elsewhere, or the severity
@@ -844,22 +932,9 @@ export class ProblemsPanel {
       });
     }
 
-    if (this.findings.length === 0) {
-      if (this.analysisStatus === "starting" || this.analysisStatus === "restarting") {
-        return createPanelEmpty(
-          uiT(
-            this.analysisStatus === "restarting"
-              ? "ui.vbide.problems.engineRestarting"
-              : "ui.vbide.problems.engineStarting",
-          ),
-        );
-      }
-      if (this.analysisStatus === "unavailable") {
-        return createPanelEmpty(uiT("ui.vbide.problems.engineUnavailable"), {
-          label: uiT("ui.vbide.problems.retryAnalysis"),
-          onClick: () => this.handlers.reanalyse(),
-        });
-      }
+    const statusNotice = this.analysisStatusBanner(false);
+    if (statusNotice) {
+      return statusNotice;
     }
 
     const projects = this.handlers.getProjects();

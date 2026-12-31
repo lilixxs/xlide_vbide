@@ -268,6 +268,43 @@ const DRIVE = `(async () => {
       pqStartsCollapsed && expandedLocalized && recollapsed,
       JSON.stringify({ pqStartsCollapsed, expandedEmptyText, recollapsed, powerQuery: state().explorer?.powerQuery }));
 
+    // Verify Monaco Quick Fix menu header renders localized Japanese ("クイック修正") and
+    // Turn-Off rule entry shows localized rule title alongside rule code (#606).
+    const readActionWidgetTexts = (selector) => {
+      const out = [];
+      for (const el of document.querySelectorAll(selector)) {
+        out.push((el.textContent || '').trim());
+      }
+      for (const host of document.querySelectorAll('.shadow-root-host')) {
+        const sr = host.shadowRoot;
+        if (!sr) continue;
+        for (const el of sr.querySelectorAll(selector)) {
+          out.push((el.textContent || '').trim());
+        }
+      }
+      return out.filter(Boolean);
+    };
+    const qfEditor = window.xlideBridge?.workspace?.activeEditor?.();
+    let qfHeaders = [];
+    let qfItems = [];
+    if (qfEditor) {
+      const savedPos = qfEditor.getPosition() || { lineNumber: 1, column: 1 };
+      qfEditor.focus();
+      qfEditor.setPosition({ lineNumber: 11, column: 11 });
+      qfEditor.trigger('probe', 'editor.action.quickFix', null);
+      await waitFor(() => readActionWidgetTexts('.action-widget .group-header').length > 0, 3000).catch(() => false);
+      qfHeaders = readActionWidgetTexts('.action-widget .group-header');
+      qfItems = readActionWidgetTexts('.action-widget .action .title');
+      qfEditor.trigger('probe', 'hideCodeActionWidget', null);
+      qfEditor.setPosition(savedPos);
+      await sleep(80);
+    }
+    check('Monaco Quick Fix menu header renders localized Japanese ("クイック修正") and localized Turn-Off rule title (#606)',
+      qfHeaders.includes('クイック修正')
+        && !qfHeaders.includes('Quick Fix')
+        && qfItems.some((t) => t.includes('外側の宣言をシャドウしている変数 (XL0101)')),
+      JSON.stringify({ qfHeaders, qfItems }));
+
     // Runtime DOM sweep under Japanese (#523): ensure visible workbench chrome (toolbar,
     // explorer header, dock tabs, status bar, problems filter bar) contains no unlocalized
     // multi-word English prose outside preserved technical tokens.
@@ -645,6 +682,125 @@ await runPageProbe({
       name: "unsupported Office/OS locale (tlh-KL) falls back cleanly to English in welcome modal",
       ok: Boolean(fallbackWelcome && fallbackWelcome.selected === "en" && fallbackWelcome.dir === "ltr"),
       detail: JSON.stringify(fallbackWelcome),
+    });
+
+    // 2b. Full startup welcome queue (?welcome=all): delayed automatic update arriving during Step 1
+    //     keeps 1 / 2 -> 2 / 2, survives async locale load + Code Style Studio handoff, and opens cleanly at tail (#584).
+    await navigateAndWait("/index.html?welcome=all&lang=en-US");
+    const startupUpdateFlow = await inPage(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (fn, ms = 8000) => {
+        for (let t = 0; t < ms; t += 40) {
+          if (fn()) return true;
+          await sleep(40);
+        }
+        return !!fn();
+      };
+      const backdrops = () => document.querySelectorAll(".modal-backdrop").length;
+      const sendAutoUpdate = () => {
+        window.xlideBridge.handle({
+          type: "setUpdate",
+          open: true,
+          state: {
+            phase: "available",
+            installed: "1.10.5",
+            developmentBuild: false,
+            loadedFrom: null,
+            host: "Excel",
+            feed: "https://api.github.com/repos/WilliamSmithEdward/xlide_vbide/releases/latest",
+            checkedAt: "2026-12-28T12:00:00Z",
+            manual: false,
+            version: "1.10.6",
+            tag: "v1.10.6",
+            publishedAt: "2026-12-28T12:00:00Z",
+            notes: "## Release\\n- Startup update queue check.",
+            page: "https://github.com/WilliamSmithEdward/xlide_vbide/releases/tag/v1.10.6",
+            size: 1024,
+            received: 0,
+            path: null,
+            pid: 0,
+            exitCode: null,
+            failure: null,
+            skippedVersion: null,
+          },
+        });
+      };
+
+      await waitFor(() => !!document.getElementById("language-welcome-card"));
+      const step1Before = document.getElementById("language-welcome-step")?.textContent ?? null;
+      sendAutoUpdate();
+      await sleep(50);
+      const step1After = document.getElementById("language-welcome-step")?.textContent ?? null;
+      const noStackOnStep1 = !document.getElementById("update-card") && backdrops() === 1;
+
+      // Switch to Japanese so Step 1 -> Step 2 performs a real async locale pack load, and fire a duplicate auto-update mid-load.
+      const sel = document.getElementById("language-welcome-select");
+      if (sel) {
+        sel.value = "ja";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      document.getElementById("language-welcome-apply")?.click();
+      sendAutoUpdate();
+
+      const sawStep2 = await waitFor(() => !!document.getElementById("codestyle-welcome-card"));
+      const step2Text = document.getElementById("codestyle-welcome-step")?.textContent ?? null;
+      const noStackOnStep2 = !document.getElementById("update-card") && backdrops() === 1;
+
+      // Hand off from Code Style welcome to Code Style Studio; update must still wait.
+      document.getElementById("codestyle-welcome-open")?.click();
+      const sawStudio = await waitFor(() => !!document.getElementById("codestyle-card"));
+      await sleep(60);
+      const noStackOnStudio = !document.getElementById("update-card") && backdrops() === 1;
+
+      // Closing Code Style Studio releases the tail update-available step cleanly.
+      document.getElementById("codestyle-close")?.click();
+      const sawUpdate = await waitFor(() => !!document.getElementById("update-card"));
+      const singleBackdropOnUpdate = backdrops() === 1;
+      const updateTitle = document.getElementById("update-title")?.textContent ?? "";
+      const updateBtnRows = new Set(
+        [...document.querySelectorAll("#update-buttons button")].map((b) =>
+          Math.round(b.getBoundingClientRect().top),
+        ),
+      ).size;
+
+      document.getElementById("update-close")?.click();
+      await sleep(80);
+      const cleanAfterClose = !document.getElementById("update-card") && backdrops() === 0;
+
+      return {
+        step1Before,
+        step1After,
+        noStackOnStep1,
+        sawStep2,
+        step2Text,
+        noStackOnStep2,
+        sawStudio,
+        noStackOnStudio,
+        sawUpdate,
+        singleBackdropOnUpdate,
+        updateTitle,
+        updateBtnRows,
+        cleanAfterClose,
+      };
+    })()`);
+    verdict.checks.push({
+      name: "delayed automatic startup update during ?welcome=all keeps 1/2 -> 2/2, waits through async locale load + Code Style Studio, and opens once at tail (#584)",
+      ok: Boolean(
+        startupUpdateFlow
+        && startupUpdateFlow.step1Before === "1 / 2"
+        && startupUpdateFlow.step1After === "1 / 2"
+        && startupUpdateFlow.noStackOnStep1
+        && startupUpdateFlow.sawStep2
+        && startupUpdateFlow.step2Text === "2 / 2"
+        && startupUpdateFlow.noStackOnStep2
+        && startupUpdateFlow.sawStudio
+        && startupUpdateFlow.noStackOnStudio
+        && startupUpdateFlow.sawUpdate
+        && startupUpdateFlow.singleBackdropOnUpdate
+        && startupUpdateFlow.updateBtnRows === 1
+        && startupUpdateFlow.cleanAfterClose,
+      ),
+      detail: JSON.stringify(startupUpdateFlow),
     });
 
     // 3. Standalone Object Browser (`/index.html?view=objbrowser&uiLang=ja` and `/index.html?view=objbrowser&uiLang=ar`)

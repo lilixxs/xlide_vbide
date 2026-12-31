@@ -629,6 +629,34 @@ export const HOTKEY_CATALOG: readonly HotkeyEntry[] = [
     editable: true,
   },
   {
+    id: "xlide.breakpoint.editCondition",
+    category: "debug",
+    defaultKeys: "Shift+Alt+F9",
+    labelKey: "ui.vbide.breakpoints.editCondition",
+    editable: true,
+  },
+  {
+    id: "xlide.breakpoint.addLogpoint",
+    category: "debug",
+    defaultKeys: "",
+    labelKey: "ui.vbide.breakpoints.addLogpoint",
+    editable: true,
+  },
+  {
+    id: "xlide.breakpoint.next",
+    category: "debug",
+    defaultKeys: "",
+    labelKey: "ui.vbide.breakpoints.next",
+    editable: true,
+  },
+  {
+    id: "xlide.breakpoint.previous",
+    category: "debug",
+    defaultKeys: "",
+    labelKey: "ui.vbide.breakpoints.previous",
+    editable: true,
+  },
+  {
     id: "setNextStatement",
     category: "debug",
     defaultKeys: "Ctrl+F9",
@@ -847,6 +875,13 @@ export const HOTKEY_CATALOG: readonly HotkeyEntry[] = [
     category: "panels",
     defaultKeys: "",
     labelKey: "ui.vbide.toolbar.cmd.openThemes",
+    editable: true,
+  },
+  {
+    id: "openCodeStyle",
+    category: "panels",
+    defaultKeys: "",
+    labelKey: "ui.vbide.toolbar.cmd.openCodeStyle",
     editable: true,
   },
   {
@@ -1494,8 +1529,6 @@ export function openHotkeysDialog(
       });
       return pinBtn;
     };
-
-    card.classList.toggle("is-quickref", activeCategory === "quick");
 
     if (activeCategory === "quick") {
       const groups = buildQuickReferenceGroups(pinnedIds);

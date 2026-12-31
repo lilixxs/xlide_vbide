@@ -46,7 +46,11 @@ import {
 } from "./toolbar.js";
 import { DebugPanels, type LocalRow, type WatchRow } from "./shell/debugPanels.js";
 import { ImmediatePanel } from "./shell/immediatePanel.js";
-import { ShellModalsAndMenus } from "./shell/modalsAndMenus.js";
+import {
+  ShellModalsAndMenus,
+  describeBreakEditReason,
+  type BreakEditConfirmOptions,
+} from "./shell/modalsAndMenus.js";
 import { ProblemsPanel } from "./shell/problemsPanel.js";
 import { PropertiesPanel } from "./shell/propertiesPanel.js";
 import type { ProcedureComplexity } from "./complexity.js";
@@ -111,6 +115,9 @@ export class Shell {
     rawColumn?: number;
   } | null = null;
   private debugMode = "design";
+  private debugPendingEdits: string | null = null;
+  private debugBlockingModule: string | null = null;
+  private debugBlockingReason: string | null = null;
   private powerQueryAvailable = true;
   private lastPqCaretStepName: string | null = null;
   private lastPqCaretHasQuery = false;
@@ -178,6 +185,26 @@ export class Shell {
     };
     this.statusModule.addEventListener("click", revealActiveModule);
     bindStatusKey(this.statusModule, revealActiveModule);
+
+    const statusDebug = root.querySelector<HTMLElement>("#status-debug");
+    const reviewBreak = (): void => {
+      if (this.debugMode === "break" && this.debugPendingEdits === "reset") {
+        handlers.reviewBreakEdit?.();
+      }
+    };
+    if (statusDebug) {
+      statusDebug.addEventListener("click", reviewBreak);
+      statusDebug.addEventListener("keydown", (event) => {
+        if (
+          this.debugMode === "break" &&
+          this.debugPendingEdits === "reset" &&
+          (event.key === "Enter" || event.key === " ")
+        ) {
+          event.preventDefault();
+          reviewBreak();
+        }
+      });
+    }
     this.statusModule.addEventListener("contextmenu", (event) => {
       const mod = this.activeModuleName;
       if (!mod) {
@@ -304,6 +331,7 @@ export class Shell {
 
     this.toolbarRoot = root.querySelector("#toolbar") as HTMLElement;
     this.rebuildToolbar();
+    this.renderDebugStatusBadge();
 
     this.problemsPanel = new ProblemsPanel(root, this.statusProblems, {
       navigate: (module, line, column, selectLine, project, face) =>
@@ -317,6 +345,9 @@ export class Shell {
         handlers.suppressFinding(module, project, line, code),
       canTurnOffRule: (code) => handlers.canTurnOffRule(code),
       turnOffRule: (code) => handlers.turnOffRule(code),
+      ...(handlers.formatRuleLabel
+        ? { formatRuleLabel: (code: string) => handlers.formatRuleLabel!(code) }
+        : {}),
       openAnalysisRules: (focusCode) => handlers.openAnalysisRules(focusCode),
       reanalyse: () => this.hostCommand("reanalyse"),
       unignoreProject: (project) => this.hostCommand("unignoreProject", project),
@@ -345,6 +376,24 @@ export class Shell {
     this.debugPanels = new DebugPanels(root, {
       toggleLocal: (index, expression, depth, context) =>
         handlers.toggleLocal(index, expression, depth, context),
+      ...(handlers.toggleWatch
+        ? {
+            toggleWatch: (index, expression, depth, context, rootOrdinal) =>
+              handlers.toggleWatch!(index, expression, depth, context, rootOrdinal),
+          }
+        : {}),
+      ...(handlers.editWatch
+        ? {
+            editWatch: (index, expression, context) =>
+              handlers.editWatch!(index, expression, context),
+          }
+        : {}),
+      ...(handlers.deleteWatch
+        ? {
+            deleteWatch: (index, expression, context) =>
+              handlers.deleteWatch!(index, expression, context),
+          }
+        : {}),
       ...(handlers.setLocalValue
         ? { setLocalValue: (expression, value) => handlers.setLocalValue!(expression, value) }
         : {}),
@@ -355,8 +404,8 @@ export class Shell {
           target: "host",
         }),
       evaluateInImmediate: (expr) => {
-        this.immediateInput.setValue(`? ${expr}`);
         this.showImmediate();
+        this.immediatePanel.seedExpression(`? ${expr}`);
       },
       ...(handlers.focusEditor ? { focusEditor: handlers.focusEditor } : {}),
     });
@@ -604,7 +653,7 @@ export class Shell {
       this.explorer.setActivePowerQuery(activeProject, active);
     } else {
       this.explorer.setActivePowerQuery(null, null);
-      this.explorer.setActive(active, activeProject ?? undefined);
+      this.explorer.setActive(active, activeProject ?? undefined, nextFace);
     }
 
     // A Current Module scope follows the tab, so the panel is rebuilt behind it - and the
@@ -654,7 +703,7 @@ export class Shell {
       };
       this.immediatePanel.setPlaceholder(hint[host] ?? "? 1 + 1");
     }
-    this.explorer.setProjects(projects);
+    this.explorer.setProjects(projects, host);
     this.problemsPanel.onProjectsChanged();
 
     // And so does the change log's, for the stronger reason: a file that has closed must stop
@@ -664,6 +713,19 @@ export class Shell {
 
   /** The set of open files moved. The Changes pane rebuilds its file select from it. */
   projectsChanged?: () => void;
+
+  /** Migrates Problems scope filter and active project label when an unsaved project is saved as a new name. */
+  renameProject(oldProject: string, newProject: string): void {
+    const oldLow = oldProject.trim().toLowerCase();
+    const nextTrimmed = newProject.trim();
+    if (!oldLow || !nextTrimmed || oldLow === nextTrimmed.toLowerCase()) {
+      return;
+    }
+    if (this.activeModuleProject && this.activeModuleProject.toLowerCase() === oldLow) {
+      this.activeModuleProject = nextTrimmed;
+    }
+    this.problemsPanel.renameProject(oldProject, newProject);
+  }
 
   /** Takes one menu's items from the host: the bar for an empty path, a dropdown otherwise. */
   setMenu(path: number[], items: MenuItem[]): void {
@@ -873,6 +935,11 @@ export class Shell {
     this.debugPanels.setLocals(stopped, context, rows);
   }
 
+  /** Cancels any active inline Locals/Watch value editor on step, frame switch, or mode change. */
+  cancelActiveLocalEdit(): void {
+    this.debugPanels?.cancelActiveInlineEdit();
+  }
+
   /** Shows or hides the Immediate pane's "Native Immediate window is open" banner (#464). */
   setNativeImmediateOpen(open: boolean): void {
     this.immediatePanel.setNativeOpen(open);
@@ -899,8 +966,19 @@ export class Shell {
    * something stopped (the Call Stack button) grey with it, honestly, instead of
    * clicking into silence.
    */
-  setDebugMode(mode: string): void {
+  setDebugMode(
+    mode: string,
+    pendingEdits?: string | null,
+    blockingModule?: string | null,
+    blockingReason?: string | null,
+  ): void {
     this.debugMode = mode;
+    if (mode !== "break") {
+      this.debugPanels?.cancelActiveInlineEdit();
+    }
+    this.debugPendingEdits = mode === "break" ? (pendingEdits ?? "none") : null;
+    this.debugBlockingModule = mode === "break" ? (blockingModule ?? null) : null;
+    this.debugBlockingReason = mode === "break" ? (blockingReason ?? null) : null;
     const stopped = mode === "break";
     for (const button of this.toolbarRoot.querySelectorAll<HTMLButtonElement>(
       "[data-needs-break]",
@@ -919,25 +997,7 @@ export class Shell {
       runButton.setAttribute("aria-label", label);
     }
 
-    const badge = document.getElementById("status-debug");
-    if (badge) {
-      if (stopped) {
-        badge.hidden = false;
-        badge.dataset.mode = "break";
-        badge.textContent = uiT("ui.vbide.status.paused");
-        badge.title = uiT("ui.vbide.status.pausedTitle");
-      } else if (mode === "run") {
-        badge.hidden = false;
-        badge.dataset.mode = "run";
-        badge.textContent = uiT("ui.vbide.status.running");
-        badge.title = uiT("ui.vbide.status.runningTitle");
-      } else {
-        badge.hidden = true;
-        badge.textContent = "";
-        delete badge.dataset.mode;
-        badge.removeAttribute("title");
-      }
-    }
+    this.renderDebugStatusBadge();
 
     // Rows opened at a break do not outlive it.
     closeGroupIfDisabled();
@@ -947,12 +1007,70 @@ export class Shell {
     }
   }
 
+  private renderDebugStatusBadge(): void {
+    const badge = document.getElementById("status-debug");
+    if (!badge) {
+      return;
+    }
+    if (this.debugMode === "break") {
+      badge.hidden = false;
+      badge.dataset.mode = "break";
+      if (this.debugPendingEdits === "reset") {
+        badge.dataset.pending = "reset";
+        badge.classList.add("status-clickable");
+        badge.setAttribute("role", "button");
+        badge.tabIndex = 0;
+        badge.textContent = uiT("ui.vbide.status.pausedResetNeeded");
+        const reasonLabel =
+          describeBreakEditReason(this.debugBlockingReason) ??
+          uiT("ui.vbide.confirm.breakEditLabel");
+        const moduleLabel = this.debugBlockingModule || this.activeModuleName || "VBA";
+        badge.title = uiT("ui.vbide.status.pausedResetNeededTitle", {
+          name: moduleLabel,
+          reason: reasonLabel,
+        });
+      } else if (this.debugPendingEdits === "safe") {
+        badge.dataset.pending = "safe";
+        badge.classList.remove("status-clickable");
+        badge.removeAttribute("role");
+        badge.removeAttribute("tabindex");
+        badge.textContent = uiT("ui.vbide.status.pausedEditsStaged");
+        badge.title = uiT("ui.vbide.status.pausedEditsStagedTitle");
+      } else {
+        delete badge.dataset.pending;
+        badge.classList.remove("status-clickable");
+        badge.removeAttribute("role");
+        badge.removeAttribute("tabindex");
+        badge.textContent = uiT("ui.vbide.status.paused");
+        badge.title = uiT("ui.vbide.status.pausedTitle");
+      }
+    } else if (this.debugMode === "run") {
+      badge.hidden = false;
+      badge.dataset.mode = "run";
+      delete badge.dataset.pending;
+      badge.classList.remove("status-clickable");
+      badge.removeAttribute("role");
+      badge.removeAttribute("tabindex");
+      badge.textContent = uiT("ui.vbide.status.running");
+      badge.title = uiT("ui.vbide.status.runningTitle");
+    } else {
+      badge.hidden = true;
+      badge.textContent = "";
+      delete badge.dataset.mode;
+      delete badge.dataset.pending;
+      badge.classList.remove("status-clickable");
+      badge.removeAttribute("role");
+      badge.removeAttribute("tabindex");
+      badge.removeAttribute("title");
+    }
+  }
+
   /**
    * Replaces the Watch panel content. Not stopped is the idle state; stopped with no rows
    * means no watches are set.
    */
-  setWatches(stopped: boolean, rows: WatchRow[]): void {
-    this.debugPanels.setWatches(stopped, rows);
+  setWatches(stopped: boolean, rows: WatchRow[], context: string | null = null): void {
+    this.debugPanels.setWatches(stopped, rows, context);
   }
 
   /**
@@ -1127,6 +1245,11 @@ export class Shell {
     return this.explorer.unlockedProjects();
   }
 
+  /** Refreshes the currently unfolded Explorer module's procedures (#562). */
+  refreshExplorerOutline(module?: string, project?: string | null, immediate = false): void {
+    this.explorer.refreshExpandedOutline(module, project, immediate);
+  }
+
   /** Clears any inter-project module drop highlight (#493). */
   clearProjectDropTarget(): void {
     this.explorer.clearProjectDropTarget();
@@ -1143,8 +1266,12 @@ export class Shell {
   }
 
   /** Keep the changed code visible while VBA is paused, or let the developer reset and apply it. */
-  confirmBreakEdit(name: string, resetAndApply: () => void): void {
-    this.modalsAndMenus.confirmBreakEdit(name, resetAndApply);
+  confirmBreakEdit(
+    name: string,
+    resetAndApply: () => void,
+    options?: BreakEditConfirmOptions,
+  ): void {
+    this.modalsAndMenus.confirmBreakEdit(name, resetAndApply, options);
   }
 
   /** Shows where the caret is, plus selection size when text is selected. */
@@ -1277,6 +1404,7 @@ export class Shell {
       profiler: uiT("ui.vbide.pane.profiler"),
     });
     this.rebuildToolbar();
+    this.renderDebugStatusBadge();
 
     this.statusProblems.title = uiT("ui.vbide.status.showProblems");
     this.statusPosition.title = uiT("ui.vbide.status.goToLine");
@@ -1314,8 +1442,8 @@ export class Shell {
   }
 
   /** Reports analysis engine lifecycle state ("starting", "ready", "restarting", "unavailable"). */
-  setAnalysisStatus(status: AnalysisStatus): void {
-    this.problemsPanel.setAnalysisStatus(status);
+  setAnalysisStatus(status: AnalysisStatus, detail?: string): void {
+    this.problemsPanel.setAnalysisStatus(status, detail);
   }
 
   /** Replaces the live Power Query M diagnostics, merging with VBA host findings. */

@@ -6,6 +6,7 @@ import { localizeHostMessage } from "./hostmessagei18n.js";
 import { uiT, uiTPlural } from "./i18n.js";
 import "./i18nCatalog.js";
 import { openReferencesDialog } from "./referencesdialog.js";
+import { formatDiagnosticRuleLabel } from "./rulelabel.js";
 
 export const SUPPRESSION_DIRECTIVE_CODE = "analysis-suppression-directive";
 
@@ -15,6 +16,14 @@ export function getTurnOffableCodes(): Set<string> | null {
 }
 export function setTurnOffableCodes(codes: Set<string> | null): void {
   turnOffableCodesState = codes;
+}
+
+let ruleTitlesByCodeState: Map<string, string> = new Map();
+export function setRuleTitles(titles: Map<string, string>): void {
+  ruleTitlesByCodeState = titles;
+}
+export function formatRuleLabelForCode(code: string): string {
+  return formatDiagnosticRuleLabel(code, ruleTitlesByCodeState.get(code));
 }
 
 export const refreshRuleKeys: Array<() => void> = [];
@@ -424,6 +433,14 @@ export function suggestUniqueIdentifier(
   return `${prefix}${number}`;
 }
 
+/** Options controlling which sites a references lookup includes (#614). */
+export interface ReferencesRequestOptions {
+  /** Include the declaration itself (true for Shift+F12, false for CodeLens). */
+  includeDeclaration?: boolean;
+  /** Exclude self return-value slot writes inside a Function or Property Get (true for CodeLens). */
+  excludeReturnAssignments?: boolean;
+}
+
 /**
  * Every use of the symbol at the caret, in xlide's own list. One function, so the key and the
  * right-click entry cannot show two different things.
@@ -433,6 +450,7 @@ export async function referencesAt(
   model: monaco.editor.ITextModel,
   position: monaco.Position,
   named?: DocumentId | null,
+  options?: ReferencesRequestOptions,
 ): Promise<{ word: string; found: HostLocation[] } | null> {
   // The same refusal every language provider opens with: this answers for the module the host
   // believes is active and for no other, because that is what the menu entry does.
@@ -447,7 +465,13 @@ export async function referencesAt(
 
   return {
     word: model.getWordAtPosition(position)?.word ?? "",
-    found: await bridge.requestNavigation(model.getOffsetAt(position), true, true, named),
+    found: await bridge.requestNavigation(
+      model.getOffsetAt(position),
+      true,
+      options?.includeDeclaration ?? true,
+      named,
+      options?.excludeReturnAssignments ?? false,
+    ),
   };
 }
 
@@ -475,17 +499,24 @@ export async function showReferencesAt(
   model: monaco.editor.ITextModel,
   position: monaco.Position,
   named?: DocumentId | null,
+  options?: ReferencesRequestOptions,
 ): Promise<boolean> {
-  const answer = await referencesAt(bridge, model, position, named);
+  const answer = await referencesAt(bridge, model, position, named, options);
   if (!answer) {
     return false;
   }
 
   let emptyReason: string | undefined;
+  let onRetryAnalysis: (() => void) | undefined;
   if (answer.found.length === 0) {
     const status = bridge.analysisStatus();
     if (status === "unavailable") {
-      emptyReason = uiT("ui.vbide.references.engineUnavailable");
+      const base = uiT("ui.vbide.references.engineUnavailable");
+      const detail = bridge.analysisStatusDetail();
+      emptyReason = detail ? `${base} (${detail})` : base;
+      onRetryAnalysis = () => {
+        bridge.runCommand({ id: "reanalyse", target: "host" });
+      };
     } else if (status === "starting" || status === "restarting") {
       emptyReason = uiT("ui.vbide.references.engineStarting");
     }
@@ -495,6 +526,7 @@ export async function showReferencesAt(
     navigate: (module, line, column, project) =>
       bridge.navigate(module, line, column, false, project ?? undefined),
     ...(emptyReason ? { emptyReason } : {}),
+    ...(onRetryAnalysis ? { onRetryAnalysis } : {}),
   });
 
   return true;

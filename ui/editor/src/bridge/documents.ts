@@ -6,7 +6,7 @@ import {
   type DocumentId,
   type DocumentStore,
 } from "../documents.js";
-import { markNotTyped, takeFormattingMark } from "../format.js";
+import { takeFormattingMark } from "../format.js";
 import { isImmediateModel } from "../immediateentry.js";
 import { widenIfEmpty } from "../markerspan.js";
 import { getModelMParse } from "../powerquery/mLanguage.js";
@@ -17,6 +17,7 @@ import { visualColumnAt } from "../visualcolumn.js";
 import type { Workspace } from "../workspace.js";
 import { fromMonacoRange, MARKER_OWNER, markersEqual, SEVERITY } from "../bridgeHelpers.js";
 import type { HostLocation, HostMarker, HostTextChange, HostTransport } from "../bridgeTypes.js";
+import { shouldPreserveControlFocus } from "./focusGuard.js";
 
 export interface PendingCaret {
   module: string;
@@ -25,6 +26,7 @@ export interface PendingCaret {
   column: number;
   selectLine: boolean;
   end?: { line: number; column: number };
+  preserveFocus?: boolean;
 }
 
 export interface DocumentSyncHooks {
@@ -41,6 +43,7 @@ export interface DocumentSyncHooks {
     project: string | null,
     model: monaco.editor.ITextModel,
   ): void;
+  onModelLinesChanged?(id: DocumentId, model: monaco.editor.ITextModel): void;
   onClearAll(): void;
 }
 
@@ -75,6 +78,9 @@ export class BridgeDocumentSync {
 
   /** Echo suppression: true while a host edit is being written into the model. */
   private applyingHostEdit = false;
+
+  /** Models currently applying VBE-adopted line rewrites so the host marks them cleanly without re-dirtying (#658). */
+  private readonly adoptingModels = new WeakSet<monaco.editor.ITextModel>();
 
   /**
    * A caret waiting for its module to be shown; applied when the active document matches. With
@@ -135,7 +141,9 @@ export class BridgeDocumentSync {
         this.applyMarkers(model, cached);
       }
     }
-    model.onDidChangeContent((event) => this.onModelContentChanged(id, model, event));
+    model.onDidChangeContent((event) =>
+      this.onModelContentChanged(this.hooks.documents.idOf(model) ?? id, model, event),
+    );
   }
 
   onModelClosing(id: DocumentId): void {
@@ -202,13 +210,24 @@ export class BridgeDocumentSync {
     column: number,
     selectLine = false,
     project?: string,
+    endColumn?: number,
   ): void {
-    this.pendingCaret = { module, project: project ?? null, line, column, selectLine };
+    this.pendingCaret = {
+      module,
+      project: project ?? null,
+      line,
+      column,
+      selectLine,
+      ...(endColumn !== undefined && endColumn > column
+        ? { end: { line, column: endColumn } }
+        : {}),
+    };
     this.hooks.transport.post({
       type: "navigate",
       module,
       line,
       column,
+      ...(endColumn !== undefined && endColumn > column ? { endColumn } : {}),
       ...(project ? { project } : {}),
     });
     this.applyPendingCaret();
@@ -254,7 +273,12 @@ export class BridgeDocumentSync {
       editor.setPosition({ lineNumber: line, column });
     }
     editor.revealLineInCenterIfOutsideViewport(line);
-    editor.focus();
+    if (
+      !pending.preserveFocus ||
+      !shouldPreserveControlFocus(document.activeElement, editor.getDomNode())
+    ) {
+      editor.focus();
+    }
   }
 
   /** The model a host location names, or null when that module has no tab open. */
@@ -361,14 +385,21 @@ export class BridgeDocumentSync {
    * list arrives.
    */
   openDocument(moduleName: string, project: string | null, text: string): void {
-    this.hooks.documents.open(moduleName, project, text, (model, adopted) =>
-      this.adoptText(model, adopted),
-    );
+    let adoptedExisting = false;
+    this.hooks.documents.open(moduleName, project, text, (model, adopted) => {
+      adoptedExisting = true;
+      this.adoptText(model, adopted);
+    });
     this.hooks.getShell()?.setWorkspaceEmpty(false);
 
     // A group left with nothing to show asked for this; now it can.
     this.hooks.getWorkspace()?.documentOpened(moduleName, project);
     this.applyPendingCaret();
+
+    // If a new model arrived after an outline request raced it, let Explorer and Outline refresh (#562).
+    if (!adoptedExisting) {
+      this.hooks.onDocumentTextChanged(moduleName, project);
+    }
 
     // And anything that asked for the text itself rather than for a tab.
     this.documentWaiters.get(docKeyOf(moduleName, project))?.();
@@ -451,10 +482,17 @@ export class BridgeDocumentSync {
     }
 
     const caretLines = new Set<number>();
-    const showing = this.hooks.getWorkspace()?.editorShowing(model) ?? null;
-    for (const selection of showing?.getSelections() ?? []) {
-      for (let line = selection.startLineNumber; line <= selection.endLineNumber; line++) {
-        caretLines.add(line);
+    const workspace = this.hooks.getWorkspace();
+    const showing = workspace?.editorShowing(model) ?? null;
+    const isActiveCodeEditor =
+      showing !== null &&
+      showing === workspace?.activeEditor() &&
+      workspace?.activeDocument()?.face === undefined;
+    if (isActiveCodeEditor) {
+      for (const selection of showing.getSelections() ?? []) {
+        for (let line = selection.startLineNumber; line <= selection.endLineNumber; line++) {
+          caretLines.add(line);
+        }
       }
     }
 
@@ -474,9 +512,13 @@ export class BridgeDocumentSync {
       return;
     }
 
-    markNotTyped(model);
     const selections = showing?.getSelections() ?? null;
-    model.pushEditOperations(selections, edits, () => selections);
+    this.adoptingModels.add(model);
+    try {
+      model.pushEditOperations(selections, edits, () => selections);
+    } finally {
+      this.adoptingModels.delete(model);
+    }
   }
 
   /** The host has lost track of a document's text and asks for all of it. */
@@ -505,13 +547,41 @@ export class BridgeDocumentSync {
     }
   }
 
+  renameProject(oldProject: string, newProject: string): void {
+    const oldLow = oldProject.trim().toLowerCase();
+    const nextLow = newProject.trim().toLowerCase();
+    if (!oldLow || !nextLow || oldLow === nextLow) {
+      return;
+    }
+    const prefix = `${oldLow}\0`;
+    const nextPrefix = `${nextLow}\0`;
+    const rekeyMap = <T>(map: Map<string, T>): void => {
+      for (const [k, val] of [...map]) {
+        if (k.startsWith(prefix)) {
+          map.delete(k);
+          map.set(`${nextPrefix}${k.slice(prefix.length)}`, val);
+        }
+      }
+    };
+    rekeyMap(this.revisions);
+    rekeyMap(this.markersByDoc);
+    rekeyMap(this.hostSeqs);
+    rekeyMap(this.pendingDocuments);
+    if (this.stubReveal && (this.stubReveal.project ?? "").toLowerCase() === oldLow) {
+      this.stubReveal = { ...this.stubReveal, project: newProject.trim() };
+    }
+  }
+
   private onModelContentChanged(
     id: DocumentId,
     model: monaco.editor.ITextModel,
     event: monaco.editor.IModelContentChangedEvent,
   ): void {
-    if (this.applyingHostEdit || model.isDisposed()) {
+    if (model.isDisposed() || this.applyingHostEdit) {
       return;
+    }
+    if (!isPowerQueryFace(id)) {
+      this.hooks.onModelLinesChanged?.(id, model);
     }
 
     if (isPowerQueryFace(id)) {
@@ -556,6 +626,12 @@ export class BridgeDocumentSync {
     // the change: one line, no newline. A format that moves a single line has that shape, and
     // running one made the squiggle on that line vanish until the caret was moved off it. The
     // editor's change event carries no source, so the formatter marks its own edit.
+    const editSource: "format" | "adopt" | undefined = this.adoptingModels.has(model)
+      ? "adopt"
+      : takeFormattingMark(model)
+        ? "format"
+        : undefined;
+
     this.hooks.transport.post({
       type: "contentChanged",
       moduleName: id.module,
@@ -564,7 +640,7 @@ export class BridgeDocumentSync {
       changes,
       fullLength: model.getValueLength(),
       ...(hostSeq === undefined ? {} : { seq: hostSeq }),
-      ...(takeFormattingMark(model) ? { source: "format" as const } : {}),
+      ...(editSource === undefined ? {} : { source: editSource }),
     });
   }
 

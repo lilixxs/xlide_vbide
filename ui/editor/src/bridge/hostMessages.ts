@@ -8,7 +8,7 @@ import {
   type DocumentId,
   type DocumentStore,
 } from "../documents.js";
-import { setInstallPath } from "../helpdialog.js";
+import { setHelpAnalysisStatus, setInstallPath } from "../helpdialog.js";
 import { localizeHostMessage } from "../hostmessagei18n.js";
 import { uiT } from "../i18n.js";
 import { restoreUiPreferences } from "../preferences.js";
@@ -127,6 +127,7 @@ export interface HostMessageContext {
     lines: { line: number; expected: string; text: string }[],
   ): void;
   clearDocuments(): void;
+  renameProject(oldProject: string, newProject: string): void;
   syncDocument(moduleName: string, project: string | null, text: string): void;
   clearStubReveal(): void;
   consumeStubReveal(module: string | undefined): {
@@ -140,6 +141,7 @@ export interface HostMessageContext {
     column: number;
     selectLine: boolean;
     end?: { line: number; column: number };
+    preserveFocus?: boolean;
   }): void;
   applyPendingCaret(): void;
   navigate(
@@ -148,17 +150,21 @@ export interface HostMessageContext {
     column: number,
     selectLine?: boolean,
     project?: string,
+    endColumn?: number,
   ): void;
   runEditorCommand(id: string): void;
   runCommand(command: CommandRef): void;
   setHostActive(active: DocumentId | null, revision: number | null): void;
-  setAnalysisStatus(status: AnalysisStatus): void;
+  setAnalysisStatus(status: AnalysisStatus, detail?: string): void;
   setDiagnostics(moduleName: string, project: string | null, markers: HostMarker[]): boolean;
   invalidateDocCaches(docKey: string): void;
   scheduleSemanticsMoved(): void;
   onAnalysisMoved(): void;
   setCurrentLine(line: number | null): void;
-  setBreakpoints(lines: number[]): void;
+  setBreakpoints(
+    lines: number[],
+    target?: { module?: string | null; project?: string | null; clearAll?: boolean },
+  ): void;
   dispatchFormMarkup(moduleName: string, project: string | null, payload: FormMarkupPayload): void;
   dispatchFormMarkupApplied(
     moduleName: string,
@@ -178,6 +184,7 @@ export interface HostMessageContext {
   onScmStamped(stamp: number): void;
   onPowerQueryStamped(stamp: number): void;
   onPowerQueryApplySave(queryName: string, project: string | null): void;
+  onFormatBeforeSave(moduleName: string, project: string | null): void;
   notifyEngineReady(): void;
   setLocals(
     stopped: boolean,
@@ -198,7 +205,12 @@ export interface HostMessageContext {
     activeIndex: number,
     fullChain: boolean,
   ): void;
-  setDebugState(mode: string): void;
+  setDebugState(
+    mode: string,
+    pendingEdits?: string | null,
+    blockingModule?: string | null,
+    blockingReason?: string | null,
+  ): void;
   setTests(state: SetTestsState, rows: readonly TestRow[]): void;
   setTags(tags: CodeTagItem[]): void;
 }
@@ -274,7 +286,7 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
 
       workspace?.setOpen(open, message.dirty ?? [], hostActive);
       shell?.setWorkspaceEmpty(open.length === 0);
-      const resolvedActive = hostActive ?? workspace?.activeDocument() ?? null;
+      const resolvedActive = workspace?.activeDocument() ?? hostActive ?? null;
       shell?.setActiveModule(
         resolvedActive?.module ?? null,
         resolvedActive?.project ?? null,
@@ -285,6 +297,9 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
       ctx.applyPendingCaret();
       return;
     }
+    case "renameProject":
+      ctx.renameProject(message.oldProject, message.newProject);
+      return;
     case "setFindings": {
       const mapped = message.findings.map((finding) => ({
         ...finding,
@@ -295,7 +310,8 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
       return;
     }
     case "setAnalysisStatus":
-      ctx.setAnalysisStatus(message.status);
+      setHelpAnalysisStatus(message.status, message.detail);
+      ctx.setAnalysisStatus(message.status, message.detail);
       return;
     case "setProjects":
       shell?.setProjects(message.projects, message.host);
@@ -325,13 +341,30 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
       ctx.setCurrentLine(message.line);
       return;
     case "setBreakpoints":
-      ctx.setBreakpoints(message.lines);
+      ctx.setBreakpoints(message.lines, {
+        module: message.module ?? null,
+        project: message.project ?? null,
+        clearAll: message.clearAll === true,
+      });
       return;
     case "confirmClose":
       shell?.confirmClose(message.name, message.project ?? null);
       return;
     case "confirmBreakEdit":
-      shell?.confirmBreakEdit(message.name, () => ctx.runCommand({ id: "reset", target: "host" }));
+      shell?.confirmBreakEdit(
+        message.name,
+        () =>
+          ctx.transport.post({
+            type: "confirmBreakEditApply",
+            ...(message.followUp ? { followUp: message.followUp } : {}),
+            ...(message.closeModule ? { closeModule: message.closeModule } : {}),
+            ...(message.closeProject ? { closeProject: message.closeProject } : {}),
+          }),
+        {
+          reason: message.reason ?? null,
+          followUp: message.followUp ?? null,
+        },
+      );
       return;
     case "formMarkup":
       // Keyed by the FORM, not the tab: the answer describes the module, and whoever draws
@@ -396,6 +429,7 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
           ...(message.endLine !== undefined && message.endColumn !== undefined
             ? { end: { line: message.endLine, column: message.endColumn } }
             : {}),
+          ...(message.preserveFocus ? { preserveFocus: true } : {}),
         });
         ctx.applyPendingCaret();
         return;
@@ -604,6 +638,9 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
     case "powerQueryApplySave":
       ctx.onPowerQueryApplySave(message.queryName, message.project ?? null);
       return;
+    case "formatBeforeSave":
+      ctx.onFormatBeforeSave(message.moduleName, message.project ?? null);
+      return;
     case "apiResult":
       ctx.pending.api.settle(
         message.id,
@@ -638,6 +675,7 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
           : {
               procedures: message.procedures,
               symbols: message.symbols ?? message.procedures,
+              ...(message.fallback ? { fallback: true } : {}),
             },
       );
       return;
@@ -665,6 +703,8 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
           message.truncated,
           message.replaced ?? 0,
           message.invalid ?? false,
+          message.singleModule ?? null,
+          message.singleProject ?? null,
         );
       return;
     case "setLocals":
@@ -677,7 +717,7 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
       });
       return;
     case "setWatches":
-      shell?.setWatches(message.stopped, message.rows ?? []);
+      shell?.setWatches(message.stopped, message.rows ?? [], message.context ?? null);
       return;
     case "setCallStack":
       ctx.setCallStack(
@@ -688,7 +728,12 @@ export function handleHostMessage(ctx: HostMessageContext, message: HostMessage)
       );
       return;
     case "setDebugState":
-      ctx.setDebugState(message.mode);
+      ctx.setDebugState(
+        message.mode,
+        message.pendingEdits ?? null,
+        message.blockingModule ?? null,
+        message.blockingReason ?? null,
+      );
       return;
     case "setTests":
       ctx.setTests(message, message.rows);

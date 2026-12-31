@@ -297,6 +297,7 @@ export function buildUiSnapshot(
     agent: agentDialogProbe()?.state() ?? null,
     extract: extractDialogProbe()?.state() ?? null,
     languageDialog: parts.languageDialogState(),
+    codeStyleWelcome: parts.codeStyleWelcomeState(),
     longTasks: [...longTasks],
     semanticMisfits: readSemanticMisfits(),
     census: bridge.modelCensus(),
@@ -306,6 +307,7 @@ export function buildUiSnapshot(
       return model ? parts.bookmarks.marksOn(model) : [];
     })(),
     bookmarksPane: parts.bookmarksPane.state(),
+    breakpointsPane: parts.breakpointsPane.state(),
     tagsPane: parts.tagsPane.state(),
     powerQuery: parts.powerQuery.state(),
     at: at ? describeAt(parts, at) : null,

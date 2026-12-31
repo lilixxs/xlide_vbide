@@ -1,4 +1,5 @@
 import * as monaco from "monaco-editor/editor/editor.api.js";
+import { highlightOccurrencesOptions, syncHighlightOccurrences } from "../highlightOccurrences.js";
 import { localizeHostMessage } from "../hostmessagei18n.js";
 import { isImeComposing, onDidChangeUiLanguage, uiT } from "../i18n.js";
 import { openModal, type OpenModal } from "../modal.js";
@@ -908,14 +909,20 @@ export function createPowerQueryModal(host: PowerQueryModalHost): PowerQueryModa
       parameterHints: { enabled: true },
       hover: { enabled: "on", delay: 180 },
       fixedOverflowWidgets: true,
+      ...highlightOccurrencesOptions(settings.highlightOccurrences),
     });
 
     unsubSettings = onSettingsApplied((next) => {
-      editor?.updateOptions({
+      if (!editor) {
+        return;
+      }
+      editor.updateOptions({
         fontFamily: editorFontFamilyCss(next),
         fontSize: editorFontPixels(next),
         tabSize: next.formatIndentSize,
+        ...highlightOccurrencesOptions(next.highlightOccurrences),
       });
+      syncHighlightOccurrences(editor, next.highlightOccurrences);
     });
 
     // Scope modal shortcuts to this editor instance via a context key and dispose them on close
@@ -1130,6 +1137,29 @@ export function createPowerQueryModal(host: PowerQueryModalHost): PowerQueryModa
         selectQueryInternal(project, queryName);
       } else {
         open({ project, queryName });
+      }
+    },
+    renameProject: (oldProject, newProject) => {
+      const oldLow = oldProject.trim().toLowerCase();
+      const nextTrimmed = newProject.trim();
+      const nextLow = nextTrimmed.toLowerCase();
+      if (!oldLow || !nextLow || oldLow === nextLow) {
+        return;
+      }
+      if (selectedProject.toLowerCase() === oldLow) {
+        selectedProject = nextTrimmed;
+      }
+      const prefix = `${oldLow}\0`;
+      if (lastLoadedQueryKey.startsWith(prefix)) {
+        lastLoadedQueryKey = `${nextLow}\0${lastLoadedQueryKey.slice(prefix.length)}`;
+      }
+      if (pendingOpenTarget?.project && pendingOpenTarget.project.toLowerCase() === oldLow) {
+        pendingOpenTarget = { ...pendingOpenTarget, project: nextTrimmed };
+      }
+      if (modal) {
+        syncWorkbooksDropdown();
+        renderTree();
+        syncActionDisabled();
       }
     },
     applyCurrent: () => applyCurrentQueryDraft(actionCtx),

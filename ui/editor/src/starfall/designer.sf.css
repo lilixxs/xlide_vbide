@@ -9,11 +9,10 @@
     padding: 24px;
     font-size: 13px;
     color: $color.muted;
-    background: inherit;
-
-    &[hidden] {
-      display: none;
-    }
+    background: $color.editor-bg;
+    /* Explanation text wraps when narrow so the refusal or wait reason stays readable. */
+    text-align: center;
+    white-space: normal;
   }
 }
 
@@ -34,7 +33,7 @@
     tall inside a half of 37, its parent clipped the difference, and every gesture aimed by
     coordinates trusted the unclipped rect (2026-08-16). A margin belongs to the content and
     scrolls with it, which is also what it looked like all along. */
-    margin: 24px;
+    margin: 22px 24px 24px;
     position: relative;
     background: #ece9d8;
     color: #000;
@@ -84,10 +83,6 @@
     padding: 0 14px;
     font-size: 13px;
     color: #444;
-  }
-
-  .dc-form {
-    margin-top: 22px;
   }
 
   .dc-form.chromed {
@@ -249,6 +244,16 @@
     background: $color.toolbar-active;
   }
 
+  .designer-tool.armed {
+    @include xl-option-active-rules();
+    cursor: pointer;
+    transform: translateY(0);
+  }
+
+  .designer-tool.armed .designer-tool-glyph {
+    color: inherit;
+  }
+
   /* Nothing here animates for someone who has asked the machine to stop moving. */
   @media (prefers-reduced-motion: reduce) {
     .designer-tool {
@@ -388,7 +393,12 @@
   the form's ground or another control, and the gesture does not change because of what it
   passes over. Which cursor that is depends on the gesture, so the canvas is given it in code:
   the move cursor for a drag, the grabbed edge's own for a resize. */
-  .designer-canvas-scroll.dragging * {
+  .designer-canvas-scroll.placing {
+    cursor: crosshair;
+  }
+
+  .designer-canvas-scroll.dragging *,
+  .designer-canvas-scroll.placing * {
     cursor: inherit;
   }
 }

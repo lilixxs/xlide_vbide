@@ -19,6 +19,7 @@ import type {
   FormMarkupLintFinding,
   FormMarkupPayload,
 } from "./bridge.js";
+import { getSystemColours } from "./colourpicker.js";
 import { PT, TYPING_DEBOUNCE, type Box, type DesignerViewDeps } from "./designerTypes.js";
 import type { DocumentId } from "./documents.js";
 import { addZoomActions } from "./editorzoom.js";
@@ -73,12 +74,18 @@ import {
   headerOf,
   hoverFromModel,
   readLintMarkers,
+  readTagMeta,
+  renameControlInModel,
   resolveControlAtMarkupCaret,
   showLintMarkers,
   spellsProperty,
   writeBoxesToModel,
   writePropertyToModel,
 } from "./designer/documentOps.js";
+import {
+  buildDraftControlProperties,
+  isValidDraftControlName,
+} from "./designer/draftProperties.js";
 import { baseBox, paintBox, paintCanvasGrid } from "./designer/geometry.js";
 import {
   MarkupAnnotationsController,
@@ -143,6 +150,7 @@ export class DesignerView {
   private canonical: string | null = null;
   private dirty = false;
   private awaitingAdopt = false;
+  private syncSelectionOnNextUpdate = false;
   private pendingFinish: { run: boolean } | null = null;
   private readonly pendingActOutcomes: ((outcome: FormMarkupApplied) => void)[] = [];
 
@@ -305,6 +313,7 @@ export class DesignerView {
       getExtras: () => this.extras,
       selection: () => this.selection(),
       select: (name, extend, reveal) => this.select(name, extend, reveal),
+      syncSelection: () => this.syncSelection(),
       dressSelection: () => this.dressSelection(),
       redraw: () => this.redraw(),
       kindOf: (name) => this.kindOf(name),
@@ -369,10 +378,17 @@ export class DesignerView {
       if (event.reason === monaco.editor.CursorChangeReason.Explicit) {
         const multiTagLine = (this.model.getLineContent(line).match(/</g)?.length ?? 0) > 1;
         if (line === this.lastCursorSyncLine && !multiTagLine) {
+          if (event.source === "mouse") {
+            this.syncSelection();
+          }
           return;
         }
         this.lastCursorSyncLine = line;
-        this.selectFromMarkup(line, multiTagLine ? event.position.column : undefined);
+        this.selectFromMarkup(
+          line,
+          multiTagLine ? event.position.column : undefined,
+          event.source === "mouse",
+        );
       } else if (event.reason === monaco.editor.CursorChangeReason.NotSet) {
         if (
           this.model.getVersionId() === this.lastContentEditVersion &&
@@ -432,8 +448,16 @@ export class DesignerView {
     });
     this.unwatchApplySave = deps.watchApplySave((run) => this.applyNow(run));
 
-    this.unwatchVocabulary = deps.watchVocabulary((kinds) => setMarkupVocabulary(kinds));
-    if (markupVocabulary().length === 0) {
+    this.unwatchVocabulary = deps.watchVocabulary((kinds) => {
+      setMarkupVocabulary(kinds);
+      if (this.selectedName && this.isDraftControl(this.selectedName)) {
+        this.syncSelection();
+      }
+    });
+    if (
+      markupVocabulary().length === 0 ||
+      !markupVocabulary().some((kind) => kind.kind.toLowerCase() === "form")
+    ) {
       deps.requestVocabulary();
     }
 
@@ -462,6 +486,13 @@ export class DesignerView {
     this.collapsed = which;
     this.root.classList.toggle("hide-markup", which === "markup");
     this.root.classList.toggle("hide-canvas", which === "canvas");
+    if (which === null) {
+      this.chrome.splitter.removeAttribute("aria-disabled");
+      this.chrome.splitter.tabIndex = 0;
+    } else {
+      this.chrome.splitter.setAttribute("aria-disabled", "true");
+      this.chrome.splitter.tabIndex = -1;
+    }
     this.refreshCollapseTitles();
     this.layout();
   }
@@ -568,14 +599,17 @@ export class DesignerView {
       return `line ${line} is outside the document's ${lines}`;
     }
 
-    this.lastCursorSyncLine = 0;
-    this.editor.focus();
-    this.editor.setPosition({ lineNumber: line, column: 1 });
-    this.editor.revealLineInCenterIfOutsideViewport(line);
-    if (this.lastCursorSyncLine !== line) {
-      this.lastCursorSyncLine = line;
-      this.selectFromMarkup(line);
+    this.lastCursorSyncLine = line;
+    this.followingSelection = true;
+    try {
+      this.editor.focus();
+      this.editor.setPosition({ lineNumber: line, column: 1 });
+      this.editor.revealLineInCenterIfOutsideViewport(line);
+    } finally {
+      this.followingSelection = false;
     }
+    this.applyMarkupSelection(line);
+    this.editor.focus();
     return `caret on line ${line}, selecting ${this.selectedName === "" ? "the form" : this.selectedName}`;
   }
 
@@ -591,8 +625,59 @@ export class DesignerView {
     return target.toLowerCase() === this.id.module.toLowerCase() || this.kindOf(target) !== "";
   }
 
+  private isAppliedControl(name: string): boolean {
+    return (
+      name !== "" &&
+      (this.lastPayload?.controls ?? []).some(
+        (row) => row.name.toLowerCase() === name.toLowerCase(),
+      )
+    );
+  }
+
+  private isDraftControl(name: string): boolean {
+    return name !== "" && !this.isAppliedControl(name) && this.kindOf(name) !== "";
+  }
+
   writeProperty(target: string, property: string, value: string): boolean {
-    return writePropertyToModel({
+    if (property === "(Name)" && this.isDraftControl(target)) {
+      const next = value.trim();
+      if (next === target) {
+        return true;
+      }
+      if (!isValidDraftControlName(next)) {
+        this.deps.notify(uiT("ui.vbide.designer.invalidControlName", { name: next }));
+        this.syncSelection();
+        return true;
+      }
+      const lowerNext = next.toLowerCase();
+      const taken = this.index.takenNames();
+      if (
+        lowerNext === this.id.module.toLowerCase() ||
+        (lowerNext !== target.toLowerCase() && taken.has(lowerNext))
+      ) {
+        this.deps.notify(
+          uiT("ui.vbide.designer.duplicateControlName", { name: next, form: this.id.module }),
+        );
+        this.syncSelection();
+        return true;
+      }
+      if (renameControlInModel(this.model, this.index, target, next)) {
+        if (this.selectedName?.toLowerCase() === target.toLowerCase()) {
+          this.selectedName = next;
+        }
+        this.followingSelection = true;
+        try {
+          this.annotations.revealInMarkup(next, false);
+        } finally {
+          this.followingSelection = false;
+        }
+        this.lintNow();
+        this.syncSelection();
+      }
+      return true;
+    }
+
+    const handled = writePropertyToModel({
       model: this.model,
       index: this.index,
       moduleName: this.id.module,
@@ -604,16 +689,28 @@ export class DesignerView {
       value,
       onEdited: () => this.lintNow(),
     });
+    if (handled && this.isDraftControl(target)) {
+      this.syncSelection();
+    }
+    return handled;
   }
 
   spells(target: string, property: string): boolean {
-    return spellsProperty(
-      this.id.module,
-      this.owns(target),
-      (n) => this.kindOf(n),
-      target,
-      property,
-    );
+    if (property === "(Name)" && this.isDraftControl(target)) {
+      return true;
+    }
+    if (
+      spellsProperty(this.id.module, this.owns(target), (n) => this.kindOf(n), target, property)
+    ) {
+      return true;
+    }
+    if (this.isDraftControl(target) && /^[A-Za-z_][\w.]*$/.test(property)) {
+      const meta = readTagMeta(this.model, this.index, target);
+      return (
+        meta?.attributes.some((attr) => attr.name.toLowerCase() === property.toLowerCase()) === true
+      );
+    }
+    return false;
   }
 
   completions(
@@ -626,18 +723,33 @@ export class DesignerView {
     insert: string;
     replaces: { from: number; to: number };
   }[] {
-    return completionsFromModel(this.editor, this.model, line, column);
+    this.followingSelection = true;
+    try {
+      return completionsFromModel(this.editor, this.model, line, column);
+    } finally {
+      this.followingSelection = false;
+    }
   }
 
   hover(line: number, column: number): string[] {
-    return hoverFromModel(this.editor, this.model, line, column);
+    this.followingSelection = true;
+    try {
+      return hoverFromModel(this.editor, this.model, line, column);
+    } finally {
+      this.followingSelection = false;
+    }
   }
 
   headerHint(
     line: number,
     column: number,
   ): { label: string; active: number; parameter: string } | null {
-    return headerHintFromModel(this.editor, this.model, line, column);
+    this.followingSelection = true;
+    try {
+      return headerHintFromModel(this.editor, this.model, line, column);
+    } finally {
+      this.followingSelection = false;
+    }
   }
 
   private onApplied(outcome: FormMarkupApplied): void {
@@ -671,6 +783,9 @@ export class DesignerView {
   }
 
   shown(): void {
+    if (this.selectedName !== null) {
+      this.syncSelectionOnNextUpdate = true;
+    }
     this.layout();
     this.request();
   }
@@ -691,6 +806,7 @@ export class DesignerView {
     }
 
     this.chrome.notice.hidden = true;
+    this.chrome.notice.textContent = "";
 
     const adopt = this.awaitingAdopt || !this.dirty;
     const first = this.canonical === null;
@@ -744,13 +860,15 @@ export class DesignerView {
       monaco.editor.setModelMarkers(this.model, "xlide-form", []);
     }
 
-    if (afterApply) {
-      this.deps.selection(this.selectedName === "" ? null : this.selectedName);
-    }
-
+    const resyncSelection = afterApply || this.syncSelectionOnNextUpdate;
+    this.syncSelectionOnNextUpdate = false;
     this.lastPayload = payload;
     this.setDraftShown(false);
     this.renderCanvas(payload);
+
+    if (resyncSelection) {
+      this.syncSelection();
+    }
   }
 
   private previewDraft(findings: FormMarkupLintFinding[], draft: FormMarkupDraft | null): void {
@@ -758,6 +876,13 @@ export class DesignerView {
       if (this.draftShown && this.lastPayload) {
         this.setDraftShown(false);
         this.renderCanvas(this.lastPayload);
+        if (this.selectedName !== null) {
+          if (this.selectedName !== "" && !this.owns(this.selectedName)) {
+            this.select("", false, false);
+          } else {
+            this.syncSelection();
+          }
+        }
       }
       return;
     }
@@ -769,6 +894,14 @@ export class DesignerView {
     this.setDraftShown(true);
     this.lastCursorSyncLine = 0;
     this.renderCanvas(dressDraftPayload(draft, this.lastPayload));
+
+    if (this.selectedName !== null && this.selectedName !== "") {
+      if (!this.owns(this.selectedName)) {
+        this.select("", false, false);
+      } else if (this.isDraftControl(this.selectedName)) {
+        this.syncSelection();
+      }
+    }
   }
 
   private setDraftShown(shown: boolean): void {
@@ -777,13 +910,15 @@ export class DesignerView {
   }
 
   canvasSnapshot(): CanvasSnapshot {
+    const pos = this.editor.getPosition();
     return buildCanvasSnapshot({
       canvasScroll: this.chrome.canvasScroll,
       draft: this.draftShown,
       dirty: this.dirty,
       undoable: this.model.canUndo(),
       selected: this.selectedName,
-      markupLine: this.editor.getPosition()?.lineNumber ?? 0,
+      markupLine: pos?.lineNumber ?? 0,
+      markupColumn: pos?.column ?? 0,
       markupBlock:
         this.selectedName === null ? null : blockOf(this.model, this.index, this.selectedName),
       group: this.selection(),
@@ -791,6 +926,9 @@ export class DesignerView {
   }
 
   select(name: string, extend = false, reveal = true): void {
+    clearTimeout(this.selectionSyncTimer);
+    this.selectionSyncTimer = undefined;
+
     if (extend) {
       this.extendSelection(name);
       return;
@@ -812,14 +950,44 @@ export class DesignerView {
       this.followingSelection = false;
     }
 
-    const known =
-      name === "" ||
-      (this.lastPayload?.controls ?? []).some(
-        (row) => row.name.toLowerCase() === name.toLowerCase(),
-      );
-    if (known) {
-      this.deps.selection(name === "" ? null : name);
+    this.syncSelection();
+  }
+
+  syncSelection(): void {
+    if (this.selectedName === null) {
+      return;
     }
+
+    if (this.selectedName === "") {
+      this.deps.selection(null);
+      return;
+    }
+
+    if (this.isAppliedControl(this.selectedName)) {
+      this.deps.selection(this.selectedName);
+      return;
+    }
+
+    const meta = readTagMeta(this.model, this.index, this.selectedName);
+    const row =
+      (this.shownPayload?.controls ?? []).find(
+        (one) => one.name.toLowerCase() === this.selectedName!.toLowerCase(),
+      ) ?? null;
+    const kind = row?.type || meta?.tagName || "";
+    if (!kind) {
+      this.deps.selection(null);
+      return;
+    }
+
+    const properties = buildDraftControlProperties({
+      name: this.selectedName,
+      kind,
+      attributes: meta?.attributes ?? [],
+      row,
+      vocabulary: markupVocabulary(),
+      systemColours: getSystemColours(),
+    });
+    this.deps.showDraftProperties(this.selectedName, kind, properties);
   }
 
   private extendSelection(name: string): void {
@@ -851,7 +1019,7 @@ export class DesignerView {
     }
 
     this.dressSelection();
-    this.deps.selection(this.selectedName === "" ? null : this.selectedName);
+    this.syncSelection();
   }
 
   private selection(): string[] {
@@ -965,11 +1133,14 @@ export class DesignerView {
   }
 
   private kindOf(name: string): string {
-    return (
-      (this.shownPayload?.controls ?? []).find(
-        (row) => row.name.toLowerCase() === name.toLowerCase(),
-      )?.type ?? ""
-    );
+    const fromPayload = (this.shownPayload?.controls ?? []).find(
+      (row) => row.name.toLowerCase() === name.toLowerCase(),
+    )?.type;
+    if (fromPayload) {
+      return fromPayload;
+    }
+    const loc = this.index.locationOf(name);
+    return loc && loc.tagName.toLowerCase() !== "form" ? loc.tagName : "";
   }
 
   knows(name: string): boolean {
@@ -1134,22 +1305,30 @@ export class DesignerView {
     this.annotations.refreshHandlers();
   }
 
-  private selectFromMarkup(line: number, column?: number): void {
+  private applyMarkupSelection(line: number, column?: number, explicit = false): void {
+    clearTimeout(this.selectionSyncTimer);
+    this.selectionSyncTimer = undefined;
+    if (this.model.isDisposed()) {
+      return;
+    }
+    const found = resolveControlAtMarkupCaret(
+      this.model,
+      (name) => this.kindOf(name),
+      line,
+      column,
+    );
+    if (this.selectedName !== found) {
+      this.select(found, false, false);
+    } else if (explicit) {
+      this.syncSelection();
+    }
+  }
+
+  private selectFromMarkup(line: number, column?: number, explicit = false): void {
     clearTimeout(this.selectionSyncTimer);
     this.selectionSyncTimer = setTimeout(() => {
       this.selectionSyncTimer = undefined;
-      if (this.model.isDisposed()) {
-        return;
-      }
-      const found = resolveControlAtMarkupCaret(
-        this.model,
-        (name) => this.kindOf(name),
-        line,
-        column,
-      );
-      if (this.selectedName !== found) {
-        this.select(found, false, false);
-      }
+      this.applyMarkupSelection(line, column, explicit);
     }, 80);
   }
 
@@ -1174,7 +1353,7 @@ export class DesignerView {
       "aria-orientation",
       orientation === "stacked" ? "horizontal" : "vertical",
     );
-    this.chrome.markupHalf.style.removeProperty("flex");
+    this.chrome.markupHalf.style.removeProperty("--designer-markup-size");
     this.layout();
   }
 

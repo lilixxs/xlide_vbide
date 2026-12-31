@@ -84,6 +84,65 @@ internal sealed partial class AddInSession
         }
     }
 
+    private void AdoptTestProjectRename(string oldId, string newId, string newDisplay)
+    {
+        if (string.Equals(oldId, newId, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        lock (_testsSeen)
+        {
+            if (_testsSeen.Remove(oldId, out var seen))
+            {
+                _testsSeen[newId] = seen with
+                {
+                    ProjectId = newId,
+                    Name = newDisplay
+                };
+            }
+        }
+
+        lock (_moduleShapes)
+        {
+            if (_moduleShapes.Remove(oldId, out var shape))
+            {
+                _moduleShapes[newId] = shape;
+            }
+        }
+
+        var prefix = oldId + "\0";
+
+        foreach (var (key, outcome) in _testOutcomes.ToArray())
+        {
+            if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                _testOutcomes.Remove(key);
+                _testOutcomes[newId + key[oldId.Length..]] = outcome;
+            }
+        }
+
+        if (string.Equals(_testsCurrentProject, oldId, StringComparison.OrdinalIgnoreCase))
+        {
+            _testsCurrentProject = newId;
+        }
+
+        if (_testsLive is { } live)
+        {
+            for (var i = 0; i < live.Count; i++)
+            {
+                if (string.Equals(live[i].ProjectId, oldId, StringComparison.OrdinalIgnoreCase))
+                {
+                    live[i] = live[i] with
+                    {
+                        ProjectId = newId,
+                        Name = newDisplay
+                    };
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// The pane's whole picture right now: every open file's tests merged with their latest
     /// outcomes. Discovery walks the live projects on every call - tests are code, and code
@@ -105,7 +164,7 @@ internal sealed partial class AddInSession
             return ComposeTests(live);
         }
 
-        if (!_testsWalked)
+        if (!_testsWalked || _editorSurface?.HasPendingEdits == true)
         {
             return ComposeTests(Shown(ReadTestFiles()));
         }
@@ -183,6 +242,20 @@ internal sealed partial class AddInSession
                 }
 
                 var modules = TestRunService.ReadStandardModules(project);
+
+                if (_editorSurface?.HasPendingEdits == true)
+                {
+                    for (var mIdx = 0; mIdx < modules.Count; mIdx++)
+                    {
+                        var mod = modules[mIdx];
+
+                        if (_editorSurface.TryGetPendingDocText(mod.Name, display, out var pendingModText))
+                        {
+                            modules[mIdx] = (mod.Name, pendingModText);
+                        }
+                    }
+                }
+
                 var tests = TestRunService.DiscoverFrom(modules);
                 var assertModule = modules.FirstOrDefault(
                     m => string.Equals(m.Name, TestRunService.AssertModuleName, StringComparison.OrdinalIgnoreCase)
@@ -928,6 +1001,11 @@ internal sealed partial class AddInSession
 
             case "install":
                 {
+                    if (ProjectModeNow() != DesignMode)
+                    {
+                        return "the project is stopped in the debugger - press Reset before installing the test support module";
+                    }
+
                     // Unscoped, this installs into every file that needs it - which is what the chip
                     // says out loud when it is speaking for All Files, down to the count in its own
                     // label. It used to skip files holding no tests, on the rule that one is "never
@@ -998,6 +1076,11 @@ internal sealed partial class AddInSession
                     if (_testsRunning)
                     {
                         return "a test run is already in flight";
+                    }
+
+                    if (ProjectModeNow() != DesignMode)
+                    {
+                        return "the project is stopped in the debugger - press Reset before running tests";
                     }
 
                     // The facets, validated before anything runs on their say-so. An unknown tag is
@@ -1114,6 +1197,11 @@ internal sealed partial class AddInSession
 
             case "debug" when target is { Length: > 0 }:
                 {
+                    if (ProjectModeNow() != DesignMode)
+                    {
+                        return "the project is stopped in the debugger - press Reset before debugging a test";
+                    }
+
                     var holders = scope
                         .Select(
                             one => (

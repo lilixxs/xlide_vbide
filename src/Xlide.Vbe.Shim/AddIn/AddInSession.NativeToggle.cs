@@ -87,7 +87,31 @@ internal sealed partial class AddInSession
             return;
         }
 
+        // Before handing control to the native VBE while paused, commit any deferred Edit-and-Continue
+        // edits so native code windows show the current buffer; if a structural edit requires Reset,
+        // keep XLIDE visible and ask rather than hiding unapplied code (#607).
+        if ((_inBreak || EffectiveProjectMode() == BreakMode) && _editorSurface?.HasPendingEdits == true)
+        {
+            if (!TryCommitDeferredBreakEdits(out var blockingModule, out var blockingProject, out var blockingReason))
+            {
+                _editorSurface.ConfirmBreakEdit(
+                    blockingModule ?? _editorSurface.Module ?? "module",
+                    blockingProject,
+                    blockingReason,
+                    followUp: "native"
+                );
+                return;
+            }
+        }
+
         _nativeVbeMode = true;
+        FormDesignService.NativeVbeActive = true;
+        ClearBreakEditCaches();
+
+        if (_codePanes is not null)
+        {
+            _codePanes.SuppressToolbox = false;
+        }
 
         if (_nativeImmediateOpen)
         {
@@ -133,8 +157,26 @@ internal sealed partial class AddInSession
             return;
         }
 
+        var fgBeforeExit = Win32.GetForegroundWindow();
+        var restoreForeground = _frame != 0 && fgBeforeExit == _frame;
+
         _nativeVbeMode = false;
+        FormDesignService.NativeVbeActive = false;
+        ClearBreakEditCaches();
+
+        if (_codePanes is not null)
+        {
+            _codePanes.SuppressToolbox = true;
+        }
+
         _nativeReturnBanner?.Hide();
+
+        // Sync any native UserForm edits back into open XLIDE designer tabs and invalidate cached
+        // form control members before hiding native UserForm designer windows and the Toolbox (#591).
+        CheckDesignerTabsForOutsideEdits(now: true);
+        HideNativeDesignersAndToolbox();
+        FormDesignService.InvalidateControlMembers();
+        _analysis?.Reanalyse();
 
         // Re-hide native windows and toolbars that XLIDE replaces (respecting _nativeImmediateOpen),
         // then re-ghost Locals and Watches and resume the background reader (#548).
@@ -145,15 +187,27 @@ internal sealed partial class AddInSession
         PrepareLocalsGhost();
         PrepareWatchGhost();
         _ghostReaders?.Dispose();
-        _ghostReaders = GhostReaderThread.Start(_localsPalette, _watchPalette);
+        _ghostReaders = GhostReaderThread.Start(_localsPalette, _watchPalette, NotifyGhostReadingUpdated);
 
         if (_inBreak)
         {
+            _breakStop.NoteReturnedFromNativeVbe();
+            _ghostReaders?.SetLocalsEnabled(true);
+            _ghostReaders?.RequestRead();
+        }
+
+        else if (EffectiveProjectMode() == DesignMode)
+        {
+            _ghostReaders?.SetLocalsEnabled(false);
             _ghostReaders?.RequestRead();
         }
 
         RefreshSurfacePlacement();
+        InvalidateWorkbookSavedCache();
         PublishProjects();
+        ResyncFromModule();
+        PublishModules();
+        PublishProperties();
         SyncNativeImmediateState();
 
         if (!_nativeImmediateOpen)
@@ -161,6 +215,22 @@ internal sealed partial class AddInSession
             ReattachImmediateReaderAfterNativeClose();
         }
 
+        // Re-ghosting the off-screen Locals/Watch palettes above can leave the invisible Watch
+        // palette as the foreground window; hand foreground back to the editor frame so XLIDE
+        // immediately receives F5/F8 and keyboard input upon returning from Native VBE Mode.
+        var fgAfterExit = Win32.GetForegroundWindow();
+
+        if (
+            _frame != 0
+            && Win32.IsWindowVisible(_frame)
+            && (restoreForeground
+                || (fgAfterExit != 0 && (fgAfterExit == _localsPalette || fgAfterExit == _watchPalette)))
+        )
+        {
+            Win32.SetForegroundWindow(_frame);
+        }
+
+        ScheduleReclaimStolenFocus();
         Log.Info("native toggle: returned to XLIDE");
     }
 
@@ -629,12 +699,76 @@ internal sealed partial class AddInSession
         Win32.SetWindowPos(hwnd, 0, left, top, width, height, Win32.SwpNoZOrder | Win32.SwpNoActivate);
     }
 
+    /// <summary>
+    /// Hides any native UserForm designer windows and Toolbox frames left visible when returning
+    /// from temporary native VBE mode back to XLIDE (#591).
+    /// </summary>
+    private void HideNativeDesignersAndToolbox()
+    {
+        if (IsDesignerAccessBlocked(ignoreRecentLaunch: true))
+        {
+            return;
+        }
+
+        const int designerWindowType = 1;
+
+        try
+        {
+            using var windows = _editor.GetObject("Windows");
+            var count = windows?.GetInt32("Count") ?? 0;
+
+            for (var i = 1; i <= count; i++)
+            {
+                try
+                {
+                    using var window = windows!.GetItem(i);
+                    var type = window?.GetInt32("Type") ?? -1;
+
+                    if (
+                        window is not null && type is designerWindowType or NativeLayout.Toolbox
+                        && window.GetBool("Visible")
+                    )
+                    {
+                        window.SetBool("Visible", false);
+
+                        if (type == NativeLayout.Toolbox)
+                        {
+                            NativeToolbox.NotePutDown();
+                        }
+                    }
+                }
+
+                catch (Exception ex)
+                {
+                    Log.Verbose(
+                        $"native toggle: designer/toolbox window {i} could not be hidden ({ex.GetType().Name})"
+                    );
+                }
+            }
+        }
+
+        catch (Exception ex)
+        {
+            Log.Verbose($"native toggle: native designers could not be swept ({ex.GetType().Name})");
+        }
+
+        CodePaneTracker.HideVisibleMiniFrames("native-return");
+    }
+
     private void DisposeNativeToggle()
     {
         SaveNativeImmediateBounds();
         _nativeReturnBanner?.Dispose();
         _nativeReturnBanner = null;
         _nativeVbeMode = false;
+        FormDesignService.NativeVbeActive = false;
+        ClearBreakEditCaches();
+
+        if (_codePanes is not null)
+        {
+            _codePanes.SuppressToolbox = false;
+        }
+
         _nativeImmediateOpen = false;
         _nativeImmediateHwnd = 0;
     }

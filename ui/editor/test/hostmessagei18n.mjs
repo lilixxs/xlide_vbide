@@ -25,6 +25,13 @@ assert.equal(
   'ui.vbide.host.scm.neverSaved:{"file":"Book1"}',
 );
 assert.equal(
+  localizeHostMessage(
+    "Note: unapplied edits in Module1, Helpers require Reset before VBA can run them.",
+    t,
+  ),
+  'ui.vbide.host.immediate.unappliedBreakEditsNote:{"modules":"Module1, Helpers"}',
+);
+assert.equal(
   localizeHostMessage("Native Immediate evaluation failed: COM 0x80004005", t),
   'ui.vbide.host.immediate.evalFailed:{"error":"COM 0x80004005"}',
 );
@@ -1121,5 +1128,33 @@ assert.equal(
     t,
   ),
   "ui.vbide.host.analysis.engineStartFailed",
+);
+assert.equal(
+  localizeHostMessage(
+    "The analysis engine could not start. Problems, references, and definitions are unavailable until it starts. (Windows security or antivirus blocked xlide-engine.exe (Win32 error 4551: Policy blocked))",
+    t,
+  ),
+  "ui.vbide.host.analysis.engineStartFailed (Windows security or antivirus blocked xlide-engine.exe (Win32 error 4551: Policy blocked))",
+);
+assert.equal(
+  localizeHostMessage(
+    "Analysis has stopped. The problems listed are from the last pass and will not change. Use Retry Analysis in the Problems pane to start it again.",
+    t,
+  ),
+  "ui.vbide.host.analysis.stopped",
+);
+assert.equal(
+  localizeHostMessage(
+    "Analysis has stopped. The problems listed are from the last pass and will not change. Use Retry Analysis in the Problems pane to start it again. (xlide-engine.exe exited unexpectedly (code 134: FATAL ERROR))",
+    t,
+  ),
+  "ui.vbide.host.analysis.stopped (xlide-engine.exe exited unexpectedly (code 134: FATAL ERROR))",
+);
+assert.equal(
+  localizeHostMessage(
+    "Analysis has stopped. The problems listed are from the last pass and will not change. Close and reopen the editor to start it again. (xlide-engine.exe exited unexpectedly (code 134: FATAL ERROR))",
+    t,
+  ),
+  "ui.vbide.host.analysis.stopped (xlide-engine.exe exited unexpectedly (code 134: FATAL ERROR))",
 );
 console.log("ok   localizeHostMessage maps structured codes and C# host messages cleanly");

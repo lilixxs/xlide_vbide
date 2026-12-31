@@ -188,6 +188,96 @@ internal static unsafe class DialogWatch
         return expectation;
     }
 
+    /// <summary>
+    /// Scoped safety net for break-mode Edit-and-Continue COM writes (#607). If VBE7 raises a
+    /// brand-new confirmation prompt (such as "This action will reset your project, proceed anyway?")
+    /// during our ReplaceLine/InsertLines/DeleteLines call, immediately declines it via its
+    /// locale-independent Cancel/No control ID so VBE7 aborts the write atomically without resetting
+    /// the project or hanging the host thread.
+    /// </summary>
+    public static ConfirmationDecliner DecliningConfirmations(int forMs = 5000)
+    {
+        var decliner = new ConfirmationDecliner();
+        var standing = new HashSet<string>(StringComparer.Ordinal);
+
+        try
+        {
+            foreach (var dialog in Dialogs())
+            {
+                standing.Add(dialog.Window);
+            }
+        }
+
+        catch
+        {
+            return decliner;
+        }
+
+        _ = Task.Run(
+            () =>
+            {
+                var until = Environment.TickCount64 + forMs;
+
+                while (Environment.TickCount64 < until && !decliner.Closed)
+                {
+                    try
+                    {
+                        foreach (var dialog in Dialogs())
+                        {
+                            if (standing.Contains(dialog.Window) || IsNotice(dialog))
+                            {
+                                continue;
+                            }
+
+                            var decline = FindButtonByControlId(dialog, IdCancel, IdNo, IdClose)
+                                ?? Declines.FirstOrDefault(
+                                    button => dialog.Buttons.Contains(button, StringComparer.OrdinalIgnoreCase)
+                                );
+
+                            if (decline is null)
+                            {
+                                continue;
+                            }
+
+                            Log.Info(
+                                $"dialog watch: \"{dialog.Caption}\" arrived during break-mode write; declining with {decline}"
+                            );
+
+                            if (DismissWindow(dialog.Window, decline))
+                            {
+                                decliner.MarkDeclined();
+                                return;
+                            }
+                        }
+                    }
+
+                    catch
+                    {
+                        // Best-effort enumeration; retry until the scope closes.
+                    }
+
+                    Thread.Sleep(25);
+                }
+            }
+        );
+
+        return decliner;
+    }
+
+    /// <summary>Scope returned by <see cref="DecliningConfirmations"/>.</summary>
+    public sealed class ConfirmationDecliner : IDisposable
+    {
+        private int _closed;
+        private int _declined;
+
+        public bool Closed => Volatile.Read(ref _closed) == 1;
+        public bool Declined => Volatile.Read(ref _declined) == 1;
+
+        internal void MarkDeclined() => Volatile.Write(ref _declined, 1);
+
+        public void Dispose() => Volatile.Write(ref _closed, 1);
+    }
+
     private sealed class Expectation : IDisposable
     {
         private int _closed;
@@ -593,9 +683,12 @@ internal static unsafe class DialogWatch
     }
 
     /// <summary>
-    /// True when any runtime <c>ThunderDFrame</c> UserForm window belongs to this process,
-    /// including hidden modeless forms (<c>Load UserForm1</c> / <c>Me.Hide</c>) so background
-    /// Designer access never destroys loaded runtime form state (#563, #565).
+    /// True when any visible runtime <c>ThunderDFrame</c> UserForm window belongs to this process
+    /// (covering both modal and modeless <c>.Show vbModeless</c> forms, #563, #565). Idle hidden
+    /// <c>ThunderDFrame</c> instances left behind in Design Mode after <c>Load</c> or
+    /// <c>Me.Hide</c> are ignored here so they do not permanently block UserForm Designer and
+    /// Properties access (#632); active mid-macro <c>Load</c>/<c>Hide</c> execution remains
+    /// guarded by <c>VBProject.Mode</c>.
     /// </summary>
     public static bool HasAnyRunningForm()
     {
@@ -687,7 +780,11 @@ internal static unsafe class DialogWatch
             uint owner;
             Win32.GetWindowThreadProcessId(window, &owner);
 
-            if (owner == Win32.GetCurrentProcessId() && Win32.ReadClassName(window) == RunFormClass)
+            if (
+                owner == Win32.GetCurrentProcessId()
+                && Win32.IsWindowVisible(window)
+                && Win32.ReadClassName(window) == RunFormClass
+            )
             {
                 Collected.Add(window);
                 return 0;

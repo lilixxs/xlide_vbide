@@ -202,7 +202,8 @@ internal sealed partial class AddInSession : IDisposable
             AnalysisEngineState.Restarting => "restarting",
             _ => "unavailable"
         };
-        _editorSurface?.ShowAnalysisStatus(token);
+        var detail = state == AnalysisEngineState.Unavailable ? _analysis?.LastStartFailureDetail : null;
+        _editorSurface?.ShowAnalysisStatus(token, detail);
     }
 
     /// <summary>The developer's settings, loaded once per session and written on every change.</summary>
@@ -238,8 +239,13 @@ internal sealed partial class AddInSession : IDisposable
     private void OnResetAllSettings()
     {
         ResetUiLayout();
+        UserPreferences.RemoveValue(UserStateStore.UiFile, "debugInlineValues");
         OnSettingsChanged(
-            ProductSettings.Default with { LanguageWelcomeDismissed = _settings.LanguageWelcomeDismissed }
+            ProductSettings.Default with
+            {
+                LanguageWelcomeDismissed = _settings.LanguageWelcomeDismissed,
+                CodeStyleWelcomeDismissed = _settings.CodeStyleWelcomeDismissed
+            }
         );
     }
 
@@ -358,11 +364,13 @@ internal sealed partial class AddInSession : IDisposable
     }
 
     private volatile bool _stopped;
+    private HostHangWatchdog? _hostWatchdog;
 
     public AddInSession(DispatchObject editor, DispatchObject? addIn)
     {
         _editor = editor;
         _addIn = addIn;
+        HostActivity.BindHostThread(_hostThreadId);
         Interop.HostApplication.RememberEditor(editor);
 
         // The inventory reads each bare control's type library through the panel's own reader, so
@@ -598,6 +606,16 @@ internal sealed partial class AddInSession : IDisposable
         );
 
         OpenOrCloseApi(ApiWanted(_settings));
+
+        // Zero-COM Release/Debug watchdog so any future host UI-thread stall logs the active
+        // phase, marshal queue health, foreground window, and standing dialogs instead of going
+        // silent (#580).
+        _hostWatchdog ??= HostHangWatchdog.Start(
+            () => _frame,
+            () => _editorSurface?.MarshalQueueState() ?? (0, -1, -1),
+            () => _lastPublishedMode,
+            () => _editorSurface?.Module
+        );
     }
 
     /// <summary>
@@ -695,7 +713,12 @@ internal sealed partial class AddInSession : IDisposable
         // before the native layout paints - instead of a posted event later. The event route
         // stays as the correcting pass.
         _framePreferences = new WindowPreferences(UserPreferences, "editorWindow");
-        _frameSubclass ??= FrameSubclass.Install(host, PlaceSurfaceFast, () => _framePreferences?.Capture(host));
+        _frameSubclass ??= FrameSubclass.Install(
+            host,
+            PlaceSurfaceFast,
+            () => _framePreferences?.Capture(host),
+            ScheduleReclaimStolenFocus
+        );
 
         _editorSurface.KeyPressed = OnSurfaceKey;
         // The page asked for a module that is gone: say so on the surface rather than leaving the
@@ -761,8 +784,18 @@ internal sealed partial class AddInSession : IDisposable
         };
         // The page's own navigation shows its failure on screen, so it discards the complaint the
         // door reads. (A method group cannot bind here now that GoTo answers one.)
-        _editorSurface.NavigateRequested = (component, line, column, project) => GoTo(component, line, column, project);
-        _editorSurface.CommandRequested = RunCommand;
+        _editorSurface.NavigateRequested = (component, line, column, project, endColumn) => GoTo(
+            component,
+            line,
+            column,
+            project,
+            endColumn
+        );
+        // Defer toolbar/command execution off WebView2's WebMessageReceived callback so modal VBE
+        // dialogs and nested message loops cannot deadlock WebView2 (#580).
+        _editorSurface.CommandRequested = (name, project) => _editorSurface?.RunOnHostThread(
+            () => RunCommand(name, project)
+        );
         // The document names its workbook by display name; the write path resolves that to the
         // project identity so a same-named module in another workbook is never the one written.
         //
@@ -781,13 +814,12 @@ internal sealed partial class AddInSession : IDisposable
                 return;
             }
 
-            _editorSurface?.RetainRefusedEdit(component, project);
+            _editorSurface?.MarkDeferredBreak(component, project);
 
-            // A developer may dismiss this choice to keep debugging, then make another edit.
-            // The reason string is unchanged, but the choice must be available again.
+            // Never pop ConfirmBreakEdit on background timer/tab flushes (#607): edits stay safely
+            // deferred in XLIDE until the developer explicitly runs, steps, compiles, saves, or resets.
             if (refused.StartsWith($"{component} was not written while stopped:", StringComparison.Ordinal))
             {
-                _editorSurface?.ConfirmBreakEdit(component, project);
                 _saidAboutWrite[key] = refused;
                 return;
             }
@@ -802,8 +834,34 @@ internal sealed partial class AddInSession : IDisposable
         };
         _editorSurface.BreakpointToggleRequested = ToggleBreakpoint;
         _editorSurface.CommitsOnLineLeave = (_, project) => DocumentAutoSaveOn(project);
+        _editorSurface.DefersWriteInBreakMode = () => _inBreak;
+        _editorSurface.IsHostInBreakMode = () => _inBreak || EffectiveProjectMode() == BreakMode;
+        _editorSurface.DeferredEditStateChanged = () => _editorSurface?.RunOnHostThread(() =>
+        {
+            PublishModules();
+
+            if (_inBreak)
+            {
+                UpdateDebugState();
+            }
+        });
+        _editorSurface.AdoptedTextSynced = (
+            module,
+            project,
+            previousText,
+            adoptedText
+        ) => _editorSurface?.RunOnHostThread(() =>
+        {
+            if (project is { Length: > 0 } && _savedBaselines.TryGetValue(BaselineKey(project, module), out var savedBaseline) && string.Equals(savedBaseline, previousText, StringComparison.Ordinal))
+            {
+                _savedBaselines[BaselineKey(project, module)] = adoptedText;
+            }
+
+            PublishModules();
+        });
         _editorSurface.SearchRequested = OnSearchRequested;
         _editorSurface.ReplaceAllRequested = OnReplaceAllRequested;
+        _editorSurface.ReplaceMatchRequested = OnReplaceMatchRequested;
         _editorSurface.Polled = PollDebugState;
         _editorSurface.PlacementSettled = () =>
         {
@@ -820,18 +878,30 @@ internal sealed partial class AddInSession : IDisposable
             var followHostCaret = _followHostCaretAtSettle;
             _followHostCaretAtSettle = false;
             ResyncFromModule(followHostCaret);
+
+            if (followHostCaret)
+            {
+                InvalidateWorkbookSavedCache();
+                PublishModules();
+            }
         };
         _editorSurface.EvaluateRequested = EvaluateFromPanel;
         _editorSurface.SetLocalValueRequested = SetLocalValueFromPanel;
-        _editorSurface.ExternalOpenRequested = OpenExternal;
-        _editorSurface.UpdateActionRequested = action =>
+        _editorSurface.BreakEditApplyRequested = (
+            followUp,
+            closeModule,
+            closeProject
+        ) => _editorSurface?.RunOnHostThread(() => ApplyBreakEditResetAndFollowUp(followUp, closeModule, closeProject));
+        _editorSurface.BreakEditReviewRequested = () => _editorSurface?.RunOnHostThread(ReviewPendingBreakEdit);
+        _editorSurface.ExternalOpenRequested = url => _editorSurface?.RunOnHostThread(() => OpenExternal(url));
+        _editorSurface.UpdateActionRequested = action => _editorSurface?.RunOnHostThread(() =>
         {
             if (OnUpdateAction(action) is { } refused)
             {
                 _editorSurface?.Notify(refused);
                 ShowUpdate(open: false);
             }
-        };
+        });
         _editorSurface.RenameUndoRequested = id => _editorSurface?.RunOnHostThread(() => UndoRename(id));
         _editorSurface.DocumentRequested = PublishDocument;
         _editorSurface.FormMarkupRequested = PublishFormMarkup;
@@ -909,57 +979,83 @@ internal sealed partial class AddInSession : IDisposable
         );
         _editorSurface.PanelChanged = OnPanelChanged;
         _editorSurface.MenuRequested = OnMenuRequested;
-        _editorSurface.MenuExecuteRequested = OnMenuExecuteRequested;
-        _editorSurface.PropertyEditRequested = OnPropertyEdit;
-        _editorSurface.PicturePickRequested = OnPicturePick;
+        // Defer menu execution, property edits, component mutations, tab close, and host actions
+        // off WebView2's WebMessageReceived callback so synchronous VBE dialogs, VBComponents.Remove
+        // message pumps, and third-party add-in modals (such as Rubberduck Settings/About) cannot
+        // deadlock WebView2 (#580).
+        _editorSurface.MenuExecuteRequested = path => _editorSurface?.RunOnHostThread(
+            () => OnMenuExecuteRequested(path)
+        );
+        _editorSurface.PropertyEditRequested = (component, name, value) =>
+        {
+            var capturedTarget = _propertiesTarget;
+            var capturedProject = _propertiesProject;
+            var capturedControl = _propertiesControl;
+            _editorSurface?.RunOnHostThread(
+                () => OnPropertyEdit(component, name, value, capturedTarget, capturedProject, capturedControl)
+            );
+        };
+        _editorSurface.PicturePickRequested = (component, property) =>
+        {
+            var capturedTarget = _propertiesTarget;
+            var capturedProject = _propertiesProject;
+            var capturedControl = _propertiesControl;
+            OnPicturePick(component, property, capturedTarget, capturedProject, capturedControl);
+        };
         _editorSurface.ComponentSelected = OnComponentSelected;
         // The tab's X does not read the outcome: it sees its tab go, or sees the question. The
         // xlide api's caller has neither, so the method answers and this discards.
-        _editorSurface.ModuleCloseRequested = (component, project, action, face) =>
-        {
-            // A designer tab's unapplied edits live in the PAGE, so nothing here can know to
-            // hold the close - and the page asks its own question before sending one, which it
-            // did not until 2026-08-16 (this comment claimed it did; the hunt found the claim
-            // false and a Ctrl+W losing three moves with nothing said). By the time a close for
-            // a designer tab arrives here it has been answered, so it is unconditional.
-            if (face == "design")
+        _editorSurface.ModuleCloseRequested = (component, project, action, face) => _editorSurface?.RunOnHostThread(
+            () =>
             {
-                CloseDesignerTab(component, project);
-                return;
-            }
+                // A designer tab's unapplied edits live in the PAGE, so nothing here can know to
+                // hold the close - and the page asks its own question before sending one, which it
+                // did not until 2026-08-16 (this comment claimed it did; the hunt found the claim
+                // false and a Ctrl+W losing three moves with nothing said). By the time a close for
+                // a designer tab arrives here it has been answered, so it is unconditional.
+                if (face == "design")
+                {
+                    CloseDesignerTab(component, project);
+                    return;
+                }
 
-            // A past-version tab is read-only, so its close has no question to ask either.
-            if (IsHistoryFace(face))
-            {
-                CloseHistoryTab(component, project, face);
-                return;
-            }
+                // A past-version tab is read-only, so its close has no question to ask either.
+                if (IsHistoryFace(face))
+                {
+                    CloseHistoryTab(component, project, face);
+                    return;
+                }
 
-            if (IsPowerQueryFace(face))
-            {
-                ClosePowerQueryTab(component, project);
-                return;
-            }
+                if (IsPowerQueryFace(face))
+                {
+                    ClosePowerQueryTab(component, project);
+                    return;
+                }
 
-            OnModuleCloseRequested(component, project, action);
-        };
-        _editorSurface.ComponentInsertRequested = InsertComponent;
-        _editorSurface.HostActionRequested = OnHostActionRequested;
-        _editorSurface.ComponentRemoveRequested = (component, project, exportFirst) =>
-        {
-            if (exportFirst)
-            {
-                // Defer modal FilePicker.Save off WebView2's WebMessageReceived callback to avoid
-                // nested modal message-loop re-entrancy.
-                _editorSurface?.RunOnHostThread(() => ExportAndRemoveComponent(component, project));
-                return;
+                OnModuleCloseRequested(component, project, action);
             }
+        );
+        _editorSurface.ComponentInsertRequested = (kind, project) => _editorSurface?.RunOnHostThread(
+            () => InsertComponent(kind, project)
+        );
+        _editorSurface.HostActionRequested = (command, arguments) => _editorSurface?.RunOnHostThread(
+            () => OnHostActionRequested(command, arguments)
+        );
+        _editorSurface.ComponentRemoveRequested = (component, project, exportFirst) => _editorSurface?.RunOnHostThread(
+            () =>
+            {
+                if (exportFirst)
+                {
+                    ExportAndRemoveComponent(component, project);
+                    return;
+                }
 
-            if (RemoveComponent(component, project) is { } refused)
-            {
-                _editorSurface?.Notify(refused);
+                if (RemoveComponent(component, project) is { } refused)
+                {
+                    _editorSurface?.Notify(refused);
+                }
             }
-        };
+        );
         _editorSurface.ComponentExportRequested = (component, project) => _editorSurface?.RunOnHostThread(
             () => ExportComponent(component, project)
         );
@@ -1116,6 +1212,10 @@ internal sealed partial class AddInSession : IDisposable
             _lastModulesKey = null;
             _lastLanguageFactsKey = null;
             _lastPublishedSeedEdition = _analysis?.SeedEdition ?? 0;
+            _lastPublishedDebugStatus = default;
+            _lastLocalsKey = null;
+            _lastWatchesKey = null;
+            _lastCallStackStopKey = null;
 
             lock (_tagsSeen)
             {
@@ -1138,6 +1238,7 @@ internal sealed partial class AddInSession : IDisposable
             PublishProperties();
             PublishCachedTags();
             UpdateDebugState();
+            ScheduleReclaimStolenFocus();
 
             // SAY THAT THE LANGUAGE IS STILL COMING. The surface is usable about 2.8 seconds
             // before the engine answers anything (lesson 64), and an editor that looks finished
@@ -1200,7 +1301,7 @@ internal sealed partial class AddInSession : IDisposable
         // Both ghosts are read from one dedicated thread; the host thread only asks and looks.
         // Reading from here re-enters the editor's own accessibility provider and dies in
         // native faults - GhostReaderThread carries the story.
-        _ghostReaders = GhostReaderThread.Start(_localsPalette, _watchPalette);
+        _ghostReaders = GhostReaderThread.Start(_localsPalette, _watchPalette, NotifyGhostReadingUpdated);
 
         DressTitleBar(host, FramesLight(), _pageGround);
         _hostChrome ??= HostChrome.Install(host, Interop.ShimModule.SharedDirectory);
@@ -1352,7 +1453,7 @@ internal sealed partial class AddInSession : IDisposable
     /// goes on to set a breakpoint or press Run then acts on the wrong module. The developer sees
     /// that happen; a script told nothing does not.
     /// </returns>
-    private string? GoTo(string component, int line, int column, string? projectDisplay = null)
+    private string? GoTo(string component, int line, int column, string? projectDisplay = null, int? endColumn = null)
     {
         try
         {
@@ -1408,8 +1509,10 @@ internal sealed partial class AddInSession : IDisposable
                 Log.Verbose($"navigate: could not set ActiveCodePane for {component} ({ex.GetType().Name})");
             }
 
-            var (vbeColumn, _) = ToVbeByteSelection(pane, line, column, line, column);
-            pane.Invoke("SetSelection", line, vbeColumn, line, vbeColumn);
+            var nativeLine = MapSurfaceLineToNativeIfDeferred(projectId, projectDisplay, component, line);
+            var targetEndColumn = endColumn is { } ec && ec > column ? ec : column;
+            var (vbeColumn, vbeEndColumn) = ToVbeByteSelection(pane, nativeLine, column, nativeLine, targetEndColumn);
+            pane.Invoke("SetSelection", nativeLine, vbeColumn, nativeLine, vbeEndColumn);
 
             // The surface shows one (module, WORKBOOK) pair, and a module name is not unique
             // across workbooks: two open workbooks can each hold a Helpers. Comparing the name
@@ -1460,6 +1563,32 @@ internal sealed partial class AddInSession : IDisposable
                 _editorSurface.Reveal(line);
             }
 
+            // In Break Mode, explicit navigation (Explorer, Search, Go to Definition, Problems)
+            // moves VBE's caret without moving the executing statement; record it after any module
+            // switch so the yellow marker stays strictly on TrueStop and polls do not fight the caret (#573).
+            if (_inBreak)
+            {
+                var actualPaneLine = nativeLine;
+
+                try
+                {
+                    Span<int> sel = stackalloc int[4];
+                    pane.InvokeInt32s("GetSelection", sel);
+
+                    if (sel[0] >= 1)
+                    {
+                        actualPaneLine = sel[0];
+                    }
+                }
+
+                catch
+                {
+                    // Fall back to mapped nativeLine when selection cannot be read.
+                }
+
+                NoteBreakSurfaceNavigation(projectId, component, actualPaneLine);
+            }
+
             // Activating the native pane moved keyboard focus onto it, and the developer is not
             // looking at it. Without this, every key after a navigation went to the covered
             // pane: Ctrl+W closed nothing, typing typed nowhere visible.
@@ -1486,7 +1615,17 @@ internal sealed partial class AddInSession : IDisposable
     {
         try
         {
-            _analysis = new AnalysisService(_editor);
+            _analysis = new AnalysisService(_editor)
+            {
+                DeferredSourceOverlay = (moduleName, projectDisplay) => _editorSurface?.TryGetPendingDocText(
+                    moduleName,
+                    projectDisplay,
+                    out var pending
+                )
+                    == true
+                    ? pending
+                    : null
+            };
             _analysis.UseSeverityOverrides(_settings.AnalysisRuleSeverityOverrides);
             _analysis.UseIgnoredProjects(_settings.IgnoredProjects);
             _analysis.UseLocale(_settings.EffectiveLanguage, reanalyse: false);
@@ -1526,20 +1665,21 @@ internal sealed partial class AddInSession : IDisposable
             );
 
             // And when initial startup fails (antivirus block, missing binary, or cold-start timeout),
-            // clear the "Starting analysis..." hold and inform the user (#567).
-            _analysis.EngineStartFailed = () => _editorSurface?.RunOnHostThread(() =>
+            // clear the "Starting analysis..." hold and inform the user (#567, #576).
+            _analysis.EngineStartFailed = detail => _editorSurface?.RunOnHostThread(() =>
             {
                 _editorSurface?.Hold(string.Empty);
-                _editorSurface?.Notify("The analysis engine could not start. Problems, references, and definitions are unavailable until it starts.");
+                var message = detail is { Length: > 0 } ? $"The analysis engine could not start. Problems, references, and definitions are unavailable until it starts. ({detail})" : "The analysis engine could not start. Problems, references, and definitions are unavailable until it starts.";
+                _editorSurface?.Notify(message);
             });
 
-            // And when the restarts are spent, which is the end of analysis for this session.
-            _analysis.EngineStopped = () => _editorSurface?.RunOnHostThread(
-                () => _editorSurface?.Notify(
-                    "Analysis has stopped. The problems listed are from the last pass and will not "
-                        + "change. Close and reopen the editor to start it again."
-                )
-            );
+            // And when the restarts are spent, which is the end of analysis until retried (#576).
+            _analysis.EngineStopped = detail => _editorSurface?.RunOnHostThread(() =>
+            {
+                var baseMessage = "Analysis has stopped. The problems listed are from the last pass and will not " + "change. Use Retry Analysis in the Problems pane to start it again.";
+                var message = detail is { Length: > 0 } ? $"{baseMessage} ({detail})" : baseMessage;
+                _editorSurface?.Notify(message);
+            });
 
             // AND THE WAIT BEFORE IT EVER STARTS, which is the one the developer actually meets.
             //
@@ -1677,9 +1817,10 @@ internal sealed partial class AddInSession : IDisposable
             // workspace - nothing else hears it, and the surface sat at its old size while the
             // window grew around it. The frame's own events re-derive placement in every state.
             _codePanes.FrameChanged = OnFrameChanged;
+            _codePanes.FocusMoved = OnProcessFocusMoved;
             _codePanes.CameForward = window =>
             {
-                if (!_surfaceShown)
+                if (!_surfaceShown || _nativeVbeMode)
                 {
                     return;
                 }
@@ -1688,6 +1829,15 @@ internal sealed partial class AddInSession : IDisposable
                 {
                     _followHostCaretAtSettle = true;
                     _editorSurface?.ArmPlacementSettle(PlacementSettleMilliseconds);
+                    ScheduleReclaimStolenFocus();
+                }
+
+                else if (IsGhostPaletteWindow(window))
+                {
+                    // VBE7 programmatically brought an off-screen ghosted Locals or Watches
+                    // floating palette forward (for example after confirming Add Watch); reclaim
+                    // focus without treating it as the developer leaving the editor (#639).
+                    ScheduleReclaimStolenFocus();
                 }
 
                 else
@@ -1761,7 +1911,7 @@ internal sealed partial class AddInSession : IDisposable
 
         _stopped = true;
         FormDesignService.InvalidateControlMembers();
-        _deferredDebugCommand = null;
+        _deferredDebugCommands.Clear();
         _returnAfterDeferredRestore = null;
         _pendingBreakpointRestores.Clear();
         _pendingUserBreakpointToggles.Clear();
@@ -1786,6 +1936,13 @@ internal sealed partial class AddInSession : IDisposable
         RunCleanup("capture frame preferences", () => _framePreferences?.Capture(_frame));
         Log.Info("session stopping");
 
+        // Stop the host-thread watchdog first so normal teardown pauses never log stall warnings.
+        RunCleanup("dispose host watchdog", () =>
+        {
+            _hostWatchdog?.Dispose();
+            _hostWatchdog = null;
+        });
+
         // A download in flight is abandoned, not finished: the installer it would have started
         // can be fetched again next session, and nothing here outlives the host.
         RunCleanup("stop updates", StopUpdates);
@@ -1801,8 +1958,20 @@ internal sealed partial class AddInSession : IDisposable
         });
 
         // Before anything is torn down, and before the engine is stopped: whatever the developer
-        // typed last must reach the module, or closing the host loses it.
-        RunCleanup("flush edits", () => _editorSurface?.FlushEdits());
+        // typed last must reach the module, or closing the host loses it. If stopped in Break Mode,
+        // commit every Edit-and-Continue safe edit without raising a blocking Reset confirmation.
+        RunCleanup("flush edits", () =>
+        {
+            if ((_inBreak || EffectiveProjectMode() == BreakMode) && _editorSurface?.HasPendingEdits == true)
+            {
+                TryCommitDeferredBreakEdits(out _, out _);
+            }
+
+            else
+            {
+                _editorSurface?.FlushEdits();
+            }
+        });
 
         // Order matters. Hooks and subclasses come out first, then windows, then automation
         // references, so nothing can call back into a half-released session.
@@ -1951,6 +2120,44 @@ internal sealed partial class AddInSession : IDisposable
         catch (Exception ex)
         {
             Log.Error("could not read the main window", ex);
+        }
+
+        try
+        {
+            using var addins = _editor.GetObject("Addins");
+
+            if (addins is not null)
+            {
+                var count = addins.GetInt32("Count");
+                var connected = new List<string>();
+
+                for (var i = 1; i <= count; i++)
+                {
+                    using var item = addins.GetItem(i);
+
+                    if (item is null || !item.GetBool("Connect"))
+                    {
+                        continue;
+                    }
+
+                    var progId = item.GetString("ProgId");
+                    var desc = item.GetString("Description");
+                    connected.Add(
+                        string.IsNullOrWhiteSpace(desc) ? (progId ?? $"#{i}") : $"{progId ?? $"#{i}"} ({desc})"
+                    );
+                }
+
+                Log.Info(
+                    connected.Count > 0
+                        ? $"vbe add-ins connected ({connected.Count}/{count}): {string.Join(", ", connected)}"
+                        : $"vbe add-ins connected (0/{count})"
+                );
+            }
+        }
+
+        catch (Exception ex)
+        {
+            Log.Verbose($"could not enumerate VBE add-ins ({ex.GetType().Name})");
         }
     }
 

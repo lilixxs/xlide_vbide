@@ -248,13 +248,48 @@
 
   #bp-rule-card {
     width: min(460px, calc(100vw - 32px));
+    height: min(352px, calc(100vh - 32px));
+    padding: 16px;
+    gap: 10px;
+    @include xl-fixed-modal-shell-rules();
+
+    & .modal-head {
+      position: static;
+      flex: 0 0 auto;
+    }
+
+    & .modal-buttons {
+      flex: 0 0 auto;
+      margin-top: 0;
+    }
+
+    & .health-title,
+    & .modal-title {
+      min-width: 0;
+      @include xl-truncate-rules();
+    }
+  }
+
+  .bp-rule-body {
+    @include xl-scroll-list-rules();
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-inline-end: 2px;
+    scrollbar-gutter: stable;
   }
 
   .bp-rule-field {
     display: flex;
     flex-direction: column;
+    flex: 0 0 auto;
+    min-width: 0;
     gap: 4px;
     font-size: 12px;
+
+    & label {
+      @include xl-truncate-rules();
+    }
   }
 
   .bp-rule-pill {
@@ -271,6 +306,23 @@
   .bp-rule-pill-log {
     background: $color.quote-bg;
     color: $color.text;
+  }
+
+  .bp-rule-pill-hits {
+    background: $color.badge-debug-bg | alpha(28%);
+    color: $color.text;
+  }
+
+  .bp-rule-error {
+    flex: 0 0 auto;
+    padding: 6px 8px;
+    border-radius: $radius.sm;
+    border: 1px solid $color.error-border;
+    background: $color.error-border | alpha(16%);
+    color: $color.text;
+    font-size: 12px;
+    /* Validation explanation inside the rule dialog wraps naturally when narrow. */
+    white-space: normal;
   }
 
   /* ---- Complexity Hotspots in Workbook Health -------------------------------------------------- */
@@ -434,7 +486,8 @@
 
   #projreplace-card {
     width: min(680px, calc(100vw - 32px));
-    max-height: min(640px, calc(100vh - 32px));
+    height: min(580px, calc(100vh - 32px));
+    max-height: calc(100vh - 32px);
   }
 
   .projreplace-inputs {
@@ -451,9 +504,8 @@
   }
 
   .projreplace-list {
-    flex: 1 1 auto;
-    min-height: 180px;
-    overflow-y: auto;
+    @include xl-scroll-list-rules();
+    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
     gap: 4px;

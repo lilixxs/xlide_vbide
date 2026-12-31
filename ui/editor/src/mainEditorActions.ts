@@ -3,11 +3,20 @@ import { MenuId, MenuRegistry } from "monaco-editor/platform/actions/common/acti
 import { ContextKeyExpr } from "monaco-editor/platform/contextkey/common/contextkey.js";
 import { EditorExtensionsRegistry } from "monaco-editor/editor/browser/editorExtensions.js";
 import { MARKER_OWNER, type EditorBridge, type HostCompletionItem } from "./bridge.js";
+import { modelCanCarryBreakpoint } from "./bridgeHelpers.js";
 import { showContextMenu } from "./contextmenu.js";
-import { DocumentStore, isPowerQueryFace } from "./documents.js";
+import { DocumentStore, HISTORY_URI_SCHEME, isHistoryFace, isPowerQueryFace } from "./documents.js";
 import { POWER_QUERY_LANGUAGE_ID } from "./powerquery/mLanguage.js";
 import { onDidChangeUiLanguage, uiT } from "./i18n.js";
 import { alignAsKeywords } from "./alignas.js";
+import {
+  isLineContinuationCursor,
+  linePrefixIsInComment,
+  linePrefixIsInStringOrComment,
+  shouldSkipAutoTrigger,
+} from "./completiongate.js";
+import { alignSelectCaseSnippetToCodeStyle, shouldIndentCaseArms } from "./selectcaseindent.js";
+import { currentSettings } from "./settings.js";
 import {
   buildProcedureDocComment,
   hasDocCommentAbove,
@@ -135,6 +144,7 @@ export function registerHostActions(
     isPowerQueryHost: () => boolean;
     registerHostContextRefresher: (fn: () => void) => () => void;
     openLanguagePicker: () => void;
+    openCodeStyle: () => void;
   },
 ): void {
   const disposables: monaco.IDisposable[] = [];
@@ -182,6 +192,13 @@ export function registerHostActions(
       monaco.KeyCode.F9,
       3,
     ],
+    [
+      "xlide.quickWatch",
+      "ui.vbide.action.quickWatch",
+      "quickWatch",
+      monaco.KeyMod.Shift | monaco.KeyCode.F9,
+      3.5,
+    ],
     // The Call Stack is the native editor's own window still, on the native editor's key.
     [
       "xlide.callStack",
@@ -197,6 +214,21 @@ export function registerHostActions(
       id: "xlide.selectLanguage",
       label: uiT("ui.vbide.action.selectLanguage"),
       run: () => pqActions.openLanguagePicker(),
+    });
+
+    addAction({
+      id: "xlide.openCodeStyle",
+      label: uiT("ui.vbide.action.openCodeStyle"),
+      run: () => pqActions.openCodeStyle(),
+    });
+
+    addAction({
+      id: "xlide.addWatch",
+      label: uiT("ui.vbide.action.addWatch"),
+      contextMenuGroupId: "1_xlide_debug",
+      contextMenuOrder: 3.4,
+      precondition: "editorLangId == vba",
+      run: () => bridge.runCommand({ id: "addWatchAtCursor", target: "host" }),
     });
 
     for (const [id, labelKey, command, key, order] of hostActions) {
@@ -935,6 +967,69 @@ export function registerHostActions(
       precondition: "xlideIsPowerQuery",
       run: (target) => pqActions.formatCurrentPowerQuery(target),
     });
+
+    addAction({
+      id: "xlide.breakpoint.editCondition",
+      label: uiT("ui.vbide.breakpoints.editCondition"),
+      precondition: "editorLangId == vba && !editorReadonly",
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.F9],
+      run: (target) => {
+        const model = target.getModel();
+        const pos = target.getPosition();
+        const id = model ? bridge.documents.idOf(model) : null;
+        if (!model || !pos || !id || id.face) {
+          return;
+        }
+        const line = pos.lineNumber;
+        const hasBp = bridge.hasBreakpointOnModelLine(model, line);
+        const canBreak = modelCanCarryBreakpoint(model, line);
+        if (!hasBp && !canBreak) {
+          bridge.shell?.notify(uiT("ui.vbide.editor.breakpointRefusedHover"));
+          return;
+        }
+        if (!hasBp && canBreak) {
+          bridge.toggleBreakpointForModel(model, line);
+        }
+        bridge.openBreakpointRuleEditor(id.project ?? null, id.module, line);
+      },
+    });
+
+    addAction({
+      id: "xlide.breakpoint.addLogpoint",
+      label: uiT("ui.vbide.breakpoints.addLogpoint"),
+      precondition: "editorLangId == vba && !editorReadonly",
+      run: (target) => {
+        const model = target.getModel();
+        const pos = target.getPosition();
+        const id = model ? bridge.documents.idOf(model) : null;
+        if (!model || !pos || !id || id.face) {
+          return;
+        }
+        const line = pos.lineNumber;
+        const hasBp = bridge.hasBreakpointOnModelLine(model, line);
+        const canBreak = modelCanCarryBreakpoint(model, line);
+        if (!hasBp && !canBreak) {
+          bridge.shell?.notify(uiT("ui.vbide.editor.breakpointRefusedHover"));
+          return;
+        }
+        if (!hasBp && canBreak) {
+          bridge.toggleBreakpointForModel(model, line);
+        }
+        bridge.openBreakpointRuleEditor(id.project ?? null, id.module, line, "logMessage");
+      },
+    });
+
+    addAction({
+      id: "xlide.breakpoint.next",
+      label: uiT("ui.vbide.breakpoints.next"),
+      run: () => bridge.stepBreakpoint(1),
+    });
+
+    addAction({
+      id: "xlide.breakpoint.previous",
+      label: uiT("ui.vbide.breakpoints.previous"),
+      run: () => bridge.stepBreakpoint(-1),
+    });
   };
   registerRemainingActions();
   const unsubLang = onDidChangeUiLanguage(() => {
@@ -991,12 +1086,98 @@ export function installMarginMenu(
       ]);
       return;
     }
+    const isReadOnlyOrHistory =
+      editor.getOption(monaco.editor.EditorOption.readOnly) ||
+      model?.uri.scheme === HISTORY_URI_SCHEME ||
+      Boolean(id && isHistoryFace(id));
+    if (isReadOnlyOrHistory) {
+      showContextMenu(event.event.posx, event.event.posy, [
+        {
+          label: uiT("ui.vbide.margin.copyLineReference"),
+          enabled: line !== undefined && id !== null,
+          run: () => {
+            if (line !== undefined && id !== null) {
+              const ref =
+                multiProject() && id.project
+                  ? `${id.project}!${id.module}:${line}`
+                  : `${id.module}:${line}`;
+              void navigator.clipboard?.writeText(ref).catch(() => {});
+            }
+          },
+        },
+        {},
+        {
+          label: uiT("ui.vbide.margin.toggleBlame"),
+          enabled: editor.getAction("xlide.blame.toggle") !== null,
+          run: () => void editor.getAction("xlide.blame.toggle")?.run(),
+        },
+      ]);
+      return;
+    }
+    const isCodeDoc = model !== null && id !== null && !id.face;
+    const hasBp = line !== undefined && isCodeDoc && bridge.hasBreakpointOnModelLine(model, line);
+    const isBpEnabled =
+      hasBp && line !== undefined && bridge.isBreakpointEnabledOnModelLine(model, line);
+    const canBreak = line !== undefined && isCodeDoc && modelCanCarryBreakpoint(model, line);
+    const bpSummary = bridge.breakpointSummary();
     showContextMenu(event.event.posx, event.event.posy, [
       {
-        label: uiT("ui.vbide.action.toggleBreakpoint"),
-        enabled: line !== undefined,
-        run: () => bridge.toggleBreakpoint(line ?? 1),
+        label: hasBp ? uiT("ui.vbide.breakpoints.remove") : uiT("ui.vbide.action.toggleBreakpoint"),
+        enabled: line !== undefined && isCodeDoc && (hasBp || canBreak),
+        run: () => {
+          if (line !== undefined && model !== null) {
+            bridge.toggleBreakpointForModel(model, line);
+          }
+        },
       },
+      ...(hasBp && line !== undefined && id !== null
+        ? [
+            {
+              label: uiT(
+                isBpEnabled ? "ui.vbide.breakpoints.disable" : "ui.vbide.breakpoints.enable",
+              ),
+              run: () => bridge.toggleBreakpointEnabled(id.project ?? null, id.module, line),
+            },
+          ]
+        : []),
+      {
+        label: uiT("ui.vbide.breakpoints.editCondition"),
+        enabled: line !== undefined && isCodeDoc && (hasBp || canBreak),
+        run: () => {
+          if (line === undefined || id === null || model === null) {
+            return;
+          }
+          if (!hasBp && canBreak) {
+            bridge.toggleBreakpointForModel(model, line);
+          }
+          bridge.openBreakpointRuleEditor(id.project ?? null, id.module, line);
+        },
+      },
+      {
+        label: uiT("ui.vbide.breakpoints.addLogpoint"),
+        enabled: line !== undefined && isCodeDoc && (hasBp || canBreak),
+        run: () => {
+          if (line === undefined || id === null || model === null) {
+            return;
+          }
+          if (!hasBp && canBreak) {
+            bridge.toggleBreakpointForModel(model, line);
+          }
+          bridge.openBreakpointRuleEditor(id.project ?? null, id.module, line, "logMessage");
+        },
+      },
+      ...(bpSummary.total > 0
+        ? [
+            {
+              label: uiT(
+                bpSummary.anyEnabled
+                  ? "ui.vbide.breakpoints.disableAll"
+                  : "ui.vbide.breakpoints.enableAll",
+              ),
+              run: () => bridge.toggleAllBreakpointsEnabled(),
+            },
+          ]
+        : []),
       {
         label: uiT("ui.vbide.margin.clearAllBreakpoints"),
         run: () =>
@@ -1058,81 +1239,23 @@ const COMPLETION_KINDS: Record<string, monaco.languages.CompletionItemKind> = {
   function: monaco.languages.CompletionItemKind.Function,
   runtime: monaco.languages.CompletionItemKind.Function,
   module: monaco.languages.CompletionItemKind.Module,
+  library: monaco.languages.CompletionItemKind.Module,
   type: monaco.languages.CompletionItemKind.Struct,
+  primitive: monaco.languages.CompletionItemKind.Struct,
+  userType: monaco.languages.CompletionItemKind.Struct,
+  ambiguous: monaco.languages.CompletionItemKind.Struct,
+  external: monaco.languages.CompletionItemKind.Interface,
+  host: monaco.languages.CompletionItemKind.Class,
+  class: monaco.languages.CompletionItemKind.Class,
+  document: monaco.languages.CompletionItemKind.Class,
+  userform: monaco.languages.CompletionItemKind.Class,
   object: monaco.languages.CompletionItemKind.Class,
   collection: monaco.languages.CompletionItemKind.Class,
   keyword: monaco.languages.CompletionItemKind.Keyword,
   color: monaco.languages.CompletionItemKind.Color,
 };
 
-/** Fast line-local check for whether `prefix` ends inside a VBA string literal or comment. */
-function linePrefixIsInStringOrComment(prefix: string): boolean {
-  let inString = false;
-  for (let i = 0; i < prefix.length; i += 1) {
-    const ch = prefix[i]!;
-    if (inString) {
-      if (ch === '"') {
-        if (prefix[i + 1] === '"') {
-          i += 1;
-        } else {
-          inString = false;
-        }
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "'") {
-      return true;
-    }
-  }
-  return inString;
-}
-
-/** True when the end of `prefix` sits inside a VBA comment (but NOT a string literal). */
-export function linePrefixIsInComment(prefix: string): boolean {
-  let inString = false;
-  for (let i = 0; i < prefix.length; i += 1) {
-    const ch = prefix[i];
-    if (inString) {
-      if (ch === '"') {
-        if (prefix[i + 1] === '"') {
-          i += 1;
-        } else {
-          inString = false;
-        }
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "'") {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Cheap client-side gate for auto-triggered completions so typing spaces or punctuation in
- * comments, strings, indentation, or after already-completed literals skips IPC completely.
- */
-export function shouldSkipAutoTrigger(linePrefix: string, triggerCharacter: string): boolean {
-  if (linePrefixIsInStringOrComment(linePrefix)) {
-    return true;
-  }
-  if (triggerCharacter === " ") {
-    const trimmed = linePrefix.replace(/[ \t]+$/, "");
-    if (trimmed.length === 0) {
-      return true;
-    }
-    const last = trimmed[trimmed.length - 1]!;
-    if (last === ")" || last === '"') {
-      return true;
-    }
-  }
-  return false;
-}
+export { isLineContinuationCursor, linePrefixIsInComment, shouldSkipAutoTrigger };
 
 /** Replacement range at `position`, handling `#` directives, `$` suffixes, and `[Bracketed]` members. */
 export function completionRangeAt(
@@ -1142,7 +1265,7 @@ export function completionRangeAt(
   const line = model.getLineContent(position.lineNumber);
   const col0 = position.column - 1;
 
-  // Bracketed member after a dot: `Me.[Unit` or `Me.[Unit Price]`.
+  // Bracketed identifier or member: `Me.[Unit`, `Me.[Unit Price]`, or bare `[Control Name]`.
   let openBracket = col0;
   while (openBracket > 0 && line[openBracket - 1] !== "[" && line[openBracket - 1] !== "]") {
     openBracket -= 1;
@@ -1150,7 +1273,7 @@ export function completionRangeAt(
   if (
     openBracket > 0 &&
     line[openBracket - 1] === "[" &&
-    /\.[ \t]*$/.test(line.slice(0, openBracket - 1))
+    !linePrefixIsInStringOrComment(line.slice(0, openBracket - 1))
   ) {
     const closeBracket = line.indexOf("]", openBracket);
     const end0 = closeBracket >= 0 ? closeBracket + 1 : col0;
@@ -1179,12 +1302,126 @@ export function completionRangeAt(
   return new monaco.Range(position.lineNumber, start + 1, position.lineNumber, end + 1);
 }
 
+export interface CompletionRequestSnapshot {
+  readonly version: number;
+  readonly immediate: boolean;
+  readonly lineNumber: number;
+  readonly column: number;
+  readonly range: monaco.Range;
+  readonly rangeStartOffset: number;
+  readonly linePrefixBeforeRange: string;
+  readonly lineSuffixAfterRange: string;
+  readonly tokenPrefixAtRequest: string;
+}
+
+export function captureCompletionRequestSnapshot(
+  model: monaco.editor.ITextModel,
+  position: monaco.Position,
+  immediate: boolean,
+): CompletionRequestSnapshot {
+  const range = completionRangeAt(model, position);
+  const line = model.getLineContent(position.lineNumber);
+  return {
+    version: model.getVersionId(),
+    immediate,
+    lineNumber: position.lineNumber,
+    column: position.column,
+    range,
+    rangeStartOffset: model.getOffsetAt({
+      lineNumber: position.lineNumber,
+      column: range.startColumn,
+    }),
+    linePrefixBeforeRange: line.slice(0, range.startColumn - 1),
+    lineSuffixAfterRange: line.slice(range.endColumn - 1),
+    tokenPrefixAtRequest: line.slice(
+      range.startColumn - 1,
+      Math.max(range.startColumn - 1, position.column - 1),
+    ),
+  };
+}
+
+const IN_FLIGHT_COMPLETION_TOKEN_RE = /^(?:#?[\p{L}\p{M}_][\p{L}\p{M}0-9_]*\$?|\[[^\]\r\n]*\]?)?$/u;
+
+/**
+ * Checks whether an async completion response whose IPC round-trip overlapped further same-word
+ * typing or idle same-line canonical recasing still applies cleanly to `model` (#651).
+ */
+export function isCompletionResponseStillApplicable(
+  model: monaco.editor.ITextModel,
+  hostActiveModel: monaco.editor.ITextModel | null,
+  snapshot: CompletionRequestSnapshot,
+): boolean {
+  if (model.isDisposed()) {
+    return false;
+  }
+  if (!snapshot.immediate && model !== hostActiveModel) {
+    return false;
+  }
+  if (model.getVersionId() === snapshot.version) {
+    return true;
+  }
+  if (snapshot.lineNumber < 1 || snapshot.lineNumber > model.getLineCount()) {
+    return false;
+  }
+  const lineNow = model.getLineContent(snapshot.lineNumber);
+  const prefixLen = snapshot.linePrefixBeforeRange.length;
+  const suffixLen = snapshot.lineSuffixAfterRange.length;
+  if (lineNow.length < prefixLen + suffixLen) {
+    return false;
+  }
+  const currentStartOffset = model.getOffsetAt({
+    lineNumber: snapshot.lineNumber,
+    column: snapshot.range.startColumn,
+  });
+  if (currentStartOffset !== snapshot.rangeStartOffset) {
+    return false;
+  }
+  if (lineNow.slice(0, prefixLen).toLowerCase() !== snapshot.linePrefixBeforeRange.toLowerCase()) {
+    return false;
+  }
+  if (
+    suffixLen > 0 &&
+    lineNow.slice(lineNow.length - suffixLen).toLowerCase() !==
+      snapshot.lineSuffixAfterRange.toLowerCase()
+  ) {
+    return false;
+  }
+  const currentToken = lineNow.slice(prefixLen, lineNow.length - suffixLen);
+  if (isLineContinuationCursor(lineNow.slice(0, lineNow.length - suffixLen))) {
+    return false;
+  }
+  const reqTokenPrefix = snapshot.tokenPrefixAtRequest;
+  if (
+    currentToken.length < reqTokenPrefix.length ||
+    currentToken.slice(0, reqTokenPrefix.length).toLowerCase() !== reqTokenPrefix.toLowerCase()
+  ) {
+    return false;
+  }
+  if (
+    (currentToken.startsWith("#") && !reqTokenPrefix.startsWith("#")) ||
+    (currentToken.startsWith("[") && !reqTokenPrefix.startsWith("["))
+  ) {
+    return false;
+  }
+  return IN_FLIGHT_COMPLETION_TOKEN_RE.test(currentToken);
+}
+
 export function toSuggestion(
   item: HostCompletionItem,
   range: monaco.Range,
+  bracketedRange = false,
 ): monaco.languages.CompletionItem {
-  const rawInsertText = item.insertText ?? item.label;
-  const isSnippet = rawInsertText.includes("${") || rawInsertText.includes("$0");
+  const styledInsertText = alignSelectCaseSnippetToCodeStyle(
+    item.insertText ?? item.label,
+    shouldIndentCaseArms(currentSettings().codeStyle),
+  );
+  const isSnippet = styledInsertText.includes("${") || styledInsertText.includes("$0");
+  const rawInsertText =
+    bracketedRange &&
+    !isSnippet &&
+    !(styledInsertText.startsWith("[") && styledInsertText.endsWith("]"))
+      ? `[${styledInsertText}]`
+      : styledInsertText;
   const insertText = isSnippet ? indentSnippetBlankLines(rawInsertText) : rawInsertText;
   // Show enum/color numeric values inline on every row (Monaco only shows `detail` on the
   // focused row, whereas CompletionItemLabel.description renders on every visible row).
@@ -1212,7 +1449,10 @@ export function toSuggestion(
   if (item.documentation) {
     suggestion.documentation = { value: item.documentation };
   }
-  if (item.filterText) {
+  if (bracketedRange && !isSnippet) {
+    const baseFilter = item.filterText ?? item.label;
+    suggestion.filterText = baseFilter.startsWith("[") ? baseFilter : `[${baseFilter}]`;
+  } else if (item.filterText) {
     suggestion.filterText = item.filterText;
   } else if (typeof label !== "string") {
     suggestion.filterText = item.label;

@@ -65,6 +65,7 @@ export type HostMessage =
       seq?: number;
     }
   | { type: "clearDocuments" }
+  | { type: "renameProject"; oldProject: string; newProject: string }
   | {
       type: "syncDocument";
       moduleName: string;
@@ -100,9 +101,23 @@ export type HostMessage =
   | { type: "setDiagnostics"; moduleName: string; project?: string | null; markers: HostMarker[] }
   | { type: "analysisMoved" }
   | { type: "setCurrentLine"; line: number | null }
-  | { type: "setBreakpoints"; lines: number[] }
+  | {
+      type: "setBreakpoints";
+      lines: number[];
+      module?: string | null;
+      project?: string | null;
+      clearAll?: boolean;
+    }
   | { type: "confirmClose"; name: string; project?: string | null }
-  | { type: "confirmBreakEdit"; name: string; project?: string | null }
+  | {
+      type: "confirmBreakEdit";
+      name: string;
+      project?: string | null;
+      reason?: string | null;
+      followUp?: string | null;
+      closeModule?: string | null;
+      closeProject?: string | null;
+    }
   | { type: "setUiState"; values: Record<string, string>; preferShared: boolean }
   | {
       type: "formMarkup";
@@ -142,6 +157,7 @@ export type HostMessage =
       endColumn?: number;
       module?: string;
       project?: string;
+      preserveFocus?: boolean;
     }
   | { type: "setMenu"; path: number[]; items: MenuItem[] }
   | { type: "setChrome"; menuBar: boolean }
@@ -258,6 +274,7 @@ export type HostMessage =
       procedures: HostProcedure[];
       symbols?: HostProcedure[];
       failed?: boolean;
+      fallback?: boolean;
     }
   | { type: "referenceMapResult"; id: number; map: ReferenceMapData | null; error?: string }
   | { type: "codeObjectsResult"; id: number; objects: HostCodeObject[]; failed?: boolean }
@@ -272,6 +289,7 @@ export type HostMessage =
   | { type: "powerQueryResult"; id: number; json: string }
   | { type: "powerQueryStamp"; stamp: number }
   | { type: "powerQueryApplySave"; queryName: string; project?: string | null }
+  | { type: "formatBeforeSave"; moduleName: string; project?: string | null }
   | { type: "setLanguageFacts"; types: string[]; procedures: string[] }
   | { type: "setTags"; tags: CodeTagItem[] }
   | ({ type: "setTests" } & SetTestsState)
@@ -293,7 +311,17 @@ export type HostMessage =
   | {
       type: "setWatches";
       stopped: boolean;
-      rows: { expression: string; value: string; kind: string; context: string }[];
+      context?: string | null;
+      rows: {
+        expression: string;
+        value: string;
+        kind: string;
+        context: string;
+        depth?: number;
+        expandable?: boolean;
+        expanded?: boolean;
+        nativeIndex?: number;
+      }[];
     }
   | {
       type: "setCallStack";
@@ -310,7 +338,13 @@ export type HostMessage =
       activeIndex?: number;
       fullChain?: boolean;
     }
-  | { type: "setDebugState"; mode: string }
+  | {
+      type: "setDebugState";
+      mode: string;
+      pendingEdits?: string | null;
+      blockingModule?: string | null;
+      blockingReason?: string | null;
+    }
   | { type: "obLibrariesResult"; id: number; libraries: ObLibrary[] }
   /** The Object Browser palette's theme and language, from the host, which hears it from the editor (#114, #438). */
   | { type: "setTheme"; light: boolean; theme?: string; language?: string }
@@ -323,6 +357,8 @@ export type HostMessage =
       truncated: boolean;
       replaced?: number;
       invalid?: boolean;
+      singleModule?: string | null;
+      singleProject?: string | null;
     }
   /** Where the self-updater stands; `open` asks for its dialog now. */
   | { type: "setUpdate"; open: boolean; state: UpdateState }
@@ -532,6 +568,7 @@ export interface HostProcedure {
 export interface HostOutlinePayload {
   procedures: HostProcedure[];
   symbols: HostProcedure[];
+  fallback?: boolean;
 }
 
 /** One entry of the code window's Object list: the name its handlers take, and its events (#101). */
@@ -797,7 +834,7 @@ export type ClientMessage =
       revision: number;
       changes: HostTextChange[];
       fullLength: number;
-      source?: "format";
+      source?: "format" | "adopt";
       seq?: number;
     }
   | { type: "documentText"; moduleName: string; project?: string; seq: number; text: string }
@@ -822,7 +859,14 @@ export type ClientMessage =
       face?: string;
       answering?: number;
     }
-  | { type: "navigate"; module: string; line: number; column: number; project?: string }
+  | {
+      type: "navigate";
+      module: string;
+      line: number;
+      column: number;
+      endColumn?: number;
+      project?: string;
+    }
   | { type: "command"; name: string; project?: string }
   | { type: "evaluate"; text: string }
   | { type: "setLocalValue"; id: number; expression: string; value: string }
@@ -910,6 +954,7 @@ export type ClientMessage =
       id: number;
       offset: number;
       includeDeclaration: boolean;
+      excludeReturnAssignments?: boolean;
       module?: string;
       project?: string;
     }
@@ -959,6 +1004,34 @@ export type ClientMessage =
       preserveCase: boolean;
       scope: string;
       replacement: string;
+      targets?: readonly {
+        project?: string | undefined;
+        module: string;
+        line: number;
+        column: number;
+      }[];
+      excludeTargets?: readonly {
+        project?: string | undefined;
+        module: string;
+        line: number;
+        column: number;
+      }[];
+    }
+  | {
+      type: "replaceMatch";
+      id: number;
+      query: string;
+      matchCase: boolean;
+      wholeWord: boolean;
+      regex: boolean;
+      codeOnly: boolean;
+      preserveCase: boolean;
+      scope: string;
+      replacement: string;
+      targetModule: string;
+      targetProject?: string | undefined;
+      targetLine: number;
+      targetColumn: number;
     }
   // Spread rather than restated, and that is the whole fix. Written out member by member, this
   // shape fell one member short of the inbound one - syncEngine - and the compiler had no way to
@@ -982,6 +1055,13 @@ export type ClientMessage =
     }
   | { type: "requestTags"; refresh?: boolean }
   | { type: "selectCallStackFrame"; index: number }
+  | {
+      type: "confirmBreakEditApply";
+      followUp?: string;
+      closeModule?: string;
+      closeProject?: string;
+    }
+  | { type: "reviewBreakEdit" }
   | { type: "trace"; text: string };
 
 export interface HostTransport {

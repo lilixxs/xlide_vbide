@@ -130,7 +130,7 @@ jobs:
         working-directory: xlide_vbide
         run: |
           $pin = Get-Content .github/analyzer.json -Raw | ConvertFrom-Json
-          if ($pin.commit -ne 'b4bea25744937f80a40e70876f97cb924886b028') {
+          if ($pin.commit -ne 'e25c7a47885b676d3926269fa1caac904746e79d') {
             throw 'Update the CI analyzer checkout when .github/analyzer.json changes.'
           }
 
@@ -138,7 +138,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WilliamSmithEdward/xlide_vscode
-          ref: b4bea25744937f80a40e70876f97cb924886b028 # xlide_vscode v14.1.2
+          ref: e25c7a47885b676d3926269fa1caac904746e79d # xlide_vscode v14.1.8
           path: xlide_vscode
           persist-credentials: false
 
@@ -320,7 +320,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.14"
           cache: pip
           cache-dependency-path: .github/requirements/prettycsharp.txt
 

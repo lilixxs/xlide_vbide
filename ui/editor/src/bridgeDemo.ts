@@ -1,5 +1,7 @@
+import { linesCanCarryBreakpoint } from "./breakpoints.js";
 import type { HostLocation, HostMessage, HostSemanticToken, HostTransport } from "./bridgeTypes.js";
 import type { ExplorerProject } from "./explorer.js";
+import { isPseudolocaleEnabled } from "./i18n.js";
 import type { MenuItem } from "./menubar.js";
 import { currentSettings, DEFAULT_SETTINGS } from "./settings.js";
 
@@ -87,6 +89,28 @@ export function demoTransport(): HostTransport {
   const openModules = ["Module1", "Module2"];
   const dirtyModules = new Set(openModules);
   let activeModule: string | null = openModules[0] ?? null;
+  const DEMO_PROJECT = "Book1.xlsm";
+  const demoBreakpoints = new Map<string, Set<number>>([["Module1", new Set([17, 30])]]);
+  const sendActiveBreakpoints = (clearAll = false): void => {
+    if (!activeModule || activeFace !== null) {
+      send({
+        type: "setBreakpoints",
+        lines: [],
+        module: null,
+        project: null,
+        ...(clearAll ? { clearAll: true } : {}),
+      });
+      return;
+    }
+    const set = demoBreakpoints.get(activeModule);
+    send({
+      type: "setBreakpoints",
+      lines: set ? [...set].sort((a, b) => a - b) : [],
+      module: activeModule,
+      project: DEMO_PROJECT,
+      ...(clearAll ? { clearAll: true } : {}),
+    });
+  };
 
   // What the Properties panel was last aimed at, so a removal can empty it the way the host does.
   let propertiesComponent: string | null = null;
@@ -102,7 +126,6 @@ export function demoTransport(): HostTransport {
   // as the same document. A tree-row drag of an OPEN module then found no tab to move (found
   // 2026-08-12 while building the drag targets, where the demo's own inconsistency masqueraded
   // as a feature bug).
-  const DEMO_PROJECT = "Book1.xlsm";
 
   /*
    * A REPOSITORY ON REQUEST, with `?scm=1`.
@@ -120,36 +143,60 @@ export function demoTransport(): HostTransport {
   const DEMO_SUGGESTED_FOLDER =
     "C:\\Users\\Demo Developer\\OneDrive - Contoso\\Documents\\Finance\\Quarterly Close\\Book1";
   const historyTabs: { module: string; short: string }[] = [];
+  const designerTabs: { module: string; project: string }[] = [];
+  let activeProjectName: string = DEMO_PROJECT;
   let activeFace: string | null = null;
 
   const sendModules = (): void => {
+    const hasActiveDesigner =
+      activeModule !== null &&
+      activeFace === "design" &&
+      designerTabs.some(
+        (tab) =>
+          tab.module.toLowerCase() === activeModule!.toLowerCase() &&
+          tab.project.toLowerCase() === activeProjectName.toLowerCase(),
+      );
     if (
       activeModule !== null &&
       !openModules.includes(activeModule) &&
+      !hasActiveDesigner &&
       !historyTabs.some(
         (tab) => tab.module === activeModule && activeFace === `history:${tab.short}`,
       )
     ) {
       activeModule = openModules[0] ?? null;
+      activeProjectName = DEMO_PROJECT;
       activeFace = null;
     }
 
-    const modules = [...openModules, ...historyTabs.map((tab) => tab.module)];
+    const modules = [
+      ...openModules,
+      ...designerTabs.map((tab) => tab.module),
+      ...historyTabs.map((tab) => tab.module),
+    ];
+    const projects = [
+      ...openModules.map(() => DEMO_PROJECT),
+      ...designerTabs.map((tab) => tab.project),
+      ...historyTabs.map(() => DEMO_PROJECT),
+    ];
+    const hasNonCodeFaces = designerTabs.length > 0 || historyTabs.length > 0;
     send({
       type: "setModules",
       modules,
-      projects: modules.map(() => DEMO_PROJECT),
+      projects,
       active: activeModule,
-      activeProject: activeModule === null ? null : DEMO_PROJECT,
+      activeProject: activeModule === null ? null : activeProjectName,
       activeFace,
       dirty: [
         ...openModules.map((name) => dirtyModules.has(name)),
+        ...designerTabs.map(() => false),
         ...historyTabs.map(() => false),
       ],
-      ...(historyTabs.length > 0
+      ...(hasNonCodeFaces
         ? {
             faces: [
               ...openModules.map(() => null),
+              ...designerTabs.map(() => "design"),
               ...historyTabs.map((tab) => `history:${tab.short}`),
             ],
           }
@@ -438,6 +485,13 @@ export function demoTransport(): HostTransport {
     }
   };
 
+  const demoWatchesStopped = true;
+  const demoWatchesContext: string | null = "VBAProject.Module1.Demo";
+  let demoWatches = [
+    { expression: "counter > 40", value: "True", kind: "Boolean", context: "Module1.Demo" },
+    { expression: "label", value: '"hello"', kind: "String", context: "Module1.Demo" },
+  ];
+
   const sendProjects = (): void => {
     const shown = soleProject ? demoProjects.slice(0, 1) : demoProjects;
     send({ type: "setProjects", projects: shown.map((one) => ({ ...one })) });
@@ -461,6 +515,9 @@ export function demoTransport(): HostTransport {
         });
         sendModules();
         const demoParams = new URLSearchParams(globalThis.location?.search ?? "");
+        const welcomeParam = demoParams.get("welcome");
+        const showLanguageWelcome = welcomeParam === "1" || welcomeParam === "all";
+        const showCodeStyleWelcome = welcomeParam === "codestyle" || welcomeParam === "all";
         send({
           type: "setSettings",
           blockLayout: "comfy",
@@ -470,8 +527,10 @@ export function demoTransport(): HostTransport {
           treeFollowsEditor: true,
           formatIndentSize: 4,
           language: demoParams.get("uiLang") ?? "",
+          languageWelcomeDismissed: !showLanguageWelcome,
+          codeStyleWelcomeDismissed: !showCodeStyleWelcome,
           detectedLanguage: demoParams.get("lang") ?? "en-US",
-          suppressLanguageWelcome: demoParams.get("welcome") !== "1",
+          suppressLanguageWelcome: !showLanguageWelcome && !showCodeStyleWelcome,
           editorFontFamily: "",
           installedMonospaceFonts: ["Cascadia Mono", "Consolas", "Courier New"],
         });
@@ -487,16 +546,15 @@ export function demoTransport(): HostTransport {
         });
         send({
           type: "setWatches",
-          stopped: true,
-          rows: [
-            { expression: "counter > 40", value: "True", kind: "Boolean", context: "Module1.Demo" },
-            { expression: "label", value: '"hello"', kind: "String", context: "Module1.Demo" },
-          ],
+          stopped: demoWatchesStopped,
+          context: demoWatchesContext,
+          rows: demoWatches,
         });
         sendProjects();
         send({
           type: "setDiagnostics",
           moduleName: "Module1",
+          project: DEMO_PROJECT,
           markers: [
             {
               startLine: 11,
@@ -525,7 +583,7 @@ export function demoTransport(): HostTransport {
             },
           ],
         });
-        send({ type: "setBreakpoints", lines: [17, 30] });
+        sendActiveBreakpoints();
         send({ type: "setCurrentLine", line: 17 });
         send({ type: "revealLine", line: 17 });
         send({ type: "setDebugState", mode: "break" });
@@ -537,6 +595,34 @@ export function demoTransport(): HostTransport {
         });
       }
       if (message.type === "activateModule") {
+        if (message.face === "design") {
+          const proj = message.project ?? DEMO_PROJECT;
+          if (
+            !designerTabs.some(
+              (tab) =>
+                tab.module.toLowerCase() === message.moduleName.toLowerCase() &&
+                tab.project.toLowerCase() === proj.toLowerCase(),
+            )
+          ) {
+            designerTabs.push({ module: message.moduleName, project: proj });
+          }
+          activeModule = message.moduleName;
+          activeProjectName = proj;
+          activeFace = "design";
+          sendModules();
+          sendActiveBreakpoints();
+          send({
+            type: "setProperties",
+            component: message.moduleName,
+            kind: "UserForm",
+            properties: [
+              { name: "(Name)", value: message.moduleName, writable: true, boolean: false },
+              { name: "Caption", value: message.moduleName, writable: true, boolean: false },
+            ],
+          });
+          return;
+        }
+
         // Activating a CLOSED module opens it, the way the host does - it re-enters the open
         // list and its text is (re)sent - so a drag of a closed module's tree row lands a tab
         // that has content. A module the demo does not know is ignored rather than opened blank.
@@ -560,14 +646,38 @@ export function demoTransport(): HostTransport {
             : undefined;
         if (wantedHistory) {
           activeModule = message.moduleName;
+          activeProjectName = DEMO_PROJECT;
           activeFace = message.face ?? null;
         } else if (openModules.includes(message.moduleName)) {
           activeModule = message.moduleName;
+          activeProjectName = DEMO_PROJECT;
           activeFace = null;
         }
         sendModules();
+        sendActiveBreakpoints();
       }
-      if (message.type === "closeModule" && message.face && message.face.startsWith("history:")) {
+      if (message.type === "closeModule" && message.face === "design") {
+        const proj = (message.project ?? DEMO_PROJECT).toLowerCase();
+        const at = designerTabs.findIndex(
+          (tab) =>
+            tab.module.toLowerCase() === message.name.toLowerCase() &&
+            tab.project.toLowerCase() === proj,
+        );
+        if (at >= 0) {
+          designerTabs.splice(at, 1);
+        }
+        if (activeFace === "design" && activeModule?.toLowerCase() === message.name.toLowerCase()) {
+          activeFace = null;
+          activeModule = openModules[0] ?? null;
+          activeProjectName = DEMO_PROJECT;
+        }
+        sendModules();
+        sendEmptyWhenNothingIsLeft();
+      } else if (
+        message.type === "closeModule" &&
+        message.face &&
+        message.face.startsWith("history:")
+      ) {
         const at = historyTabs.findIndex(
           (tab) => tab.module === message.name && `history:${tab.short}` === message.face,
         );
@@ -579,6 +689,7 @@ export function demoTransport(): HostTransport {
           activeModule = openModules[0] ?? null;
         }
         sendModules();
+        sendActiveBreakpoints();
       } else if (message.type === "closeModule") {
         if (!message.action && dirtyModules.has(message.name)) {
           // The host holds a dirty close and asks; the page's modal answers.
@@ -597,6 +708,9 @@ export function demoTransport(): HostTransport {
           }
 
           sendModules();
+          if (openModules.length > 0) {
+            sendActiveBreakpoints();
+          }
           sendEmptyWhenNothingIsLeft();
         }
       }
@@ -651,9 +765,45 @@ export function demoTransport(): HostTransport {
       if (message.type === "editProperty") {
         send({ type: "notice", text: `${message.name} set to '${message.value}'` });
       }
+      if (message.type === "navigate") {
+        if (!openModules.includes(message.module) && moduleTexts[message.module]) {
+          openModules.push(message.module);
+          send({
+            type: "openDocument",
+            moduleName: message.module,
+            project: DEMO_PROJECT,
+            text: moduleTexts[message.module]!,
+          });
+        }
+        if (openModules.includes(message.module)) {
+          activeModule = message.module;
+          activeProjectName = DEMO_PROJECT;
+          activeFace = null;
+          sendModules();
+          sendActiveBreakpoints();
+        }
+      }
+      if (message.type === "command" && message.name === "clearAllBreakpoints") {
+        demoBreakpoints.clear();
+        sendActiveBreakpoints(true);
+      }
       if (message.type === "breakpointToggleRequested") {
-        // The real host owns the breakpoint set; the demo just echoes the single line back.
-        send({ type: "setBreakpoints", lines: [message.line] });
+        const mod = activeModule ?? "Module1";
+        let set = demoBreakpoints.get(mod);
+        if (!set) {
+          set = new Set();
+          demoBreakpoints.set(mod, set);
+        }
+        if (set.has(message.line)) {
+          set.delete(message.line);
+          sendActiveBreakpoints();
+        } else {
+          const src = mod === "Module2" ? DEMO_MODULE_2 : DEMO_MODULE;
+          if (linesCanCarryBreakpoint(src.split("\n"), message.line)) {
+            set.add(message.line);
+            sendActiveBreakpoints();
+          }
+        }
       }
       if (message.type === "menu") {
         send({ type: "setMenu", path: message.path, items: demoMenuItems(message.path) });
@@ -671,6 +821,26 @@ export function demoTransport(): HostTransport {
             start: message.offset,
             end: message.offset,
           },
+        });
+      }
+      if (message.type === "analysisRules") {
+        const isJa = currentSettings().language === "ja";
+        const demoTitle = isJa
+          ? "外側の宣言をシャドウしている変数"
+          : "Variable shadows outer declaration";
+        send({
+          type: "analysisRulesResult",
+          id: message.id,
+          rules: [
+            {
+              code: "XL0101",
+              title: isPseudolocaleEnabled() ? `⟪${demoTitle}⟫` : demoTitle,
+              category: "semantic",
+              defaultSeverity: "warning",
+              allowed: ["off"],
+            },
+          ],
+          overrides: {},
         });
       }
       // One fix over the demo's one squiggle, so the lightbulb and its menu are exercisable in a
@@ -722,7 +892,9 @@ export function demoTransport(): HostTransport {
         // was not under the caret whenever Module2 was showing - and, because Module1 is searched
         // first, made an answer in another module impossible to produce here. That is the one case
         // the surface has now got wrong twice.
-        const asked = activeModule === "Module2" ? DEMO_MODULE_2 : DEMO_MODULE;
+        const targetModule =
+          message.type === "references" && message.module ? message.module : activeModule;
+        const asked = targetModule === "Module2" ? DEMO_MODULE_2 : DEMO_MODULE;
         const at = asked.slice(0, message.offset).search(/[A-Za-z0-9_]*$/);
         const word = /^[A-Za-z0-9_]+/.exec(asked.slice(at))?.[0] ?? "";
         const locations: HostLocation[] = [];
@@ -737,6 +909,7 @@ export function demoTransport(): HostTransport {
               if (column >= 0) {
                 locations.push({
                   module,
+                  project: DEMO_PROJECT,
                   line: index + 1,
                   column: column + 1,
                   length: word.length,
@@ -752,8 +925,13 @@ export function demoTransport(): HostTransport {
         send({
           type: "navigationResult",
           id: message.id,
-          // A definition is one place; references are all of them.
-          locations: message.type === "definition" ? locations.slice(0, 1) : locations,
+          // A definition is one place; references honour includeDeclaration.
+          locations:
+            message.type === "definition"
+              ? locations.slice(0, 1)
+              : message.includeDeclaration
+                ? locations
+                : locations.slice(1),
         });
       }
       // The demo's own colouring, so the legend, the delta encoding and the theme rules are
@@ -852,34 +1030,69 @@ export function demoTransport(): HostTransport {
       }
       // The demo persists nothing, so the echo IS the write: what the dialog asks for comes
       // straight back, which exercises the same applied-on-echo path the host uses.
-      if (message.type === "search" || message.type === "replaceAll") {
-        send({
-          type: "searchResult",
-          id: message.id,
-          matches:
-            message.type === "replaceAll"
-              ? []
-              : [
-                  {
-                    project: "Book1.xlsm",
-                    module: "Module1",
-                    line: 4,
-                    column: 8,
-                    length: message.query.length,
-                    preview: "    Const Banner As String = (demo match)",
-                  },
-                  {
-                    project: "Book1.xlsm",
-                    module: "Module2",
-                    line: 12,
-                    column: 5,
-                    length: message.query.length,
-                    preview: "    total = total + 1 (demo match)",
-                  },
-                ],
-          truncated: false,
-          replaced: message.type === "replaceAll" ? 2 : 0,
-        });
+      if (
+        message.type === "search" ||
+        message.type === "replaceAll" ||
+        message.type === "replaceMatch"
+      ) {
+        if (message.type === "replaceMatch") {
+          send({
+            type: "searchResult",
+            id: message.id,
+            matches: [],
+            truncated: false,
+            replaced: 1,
+            singleModule: message.targetModule,
+            singleProject: message.targetProject ?? "Book1.xlsm",
+          });
+        } else if (
+          message.type === "replaceAll" &&
+          message.targets?.length === 1 &&
+          message.targets[0]!.line <= 0
+        ) {
+          send({
+            type: "searchResult",
+            id: message.id,
+            matches: [],
+            truncated: false,
+            replaced: 1,
+            singleModule: message.targets[0]!.module,
+            singleProject: message.targets[0]!.project ?? "Book1.xlsm",
+          });
+        } else {
+          send({
+            type: "searchResult",
+            id: message.id,
+            matches:
+              message.type === "replaceAll"
+                ? []
+                : [
+                    {
+                      project: "Book1.xlsm",
+                      module: "Module1",
+                      line: 4,
+                      column: 8,
+                      length: message.query.length,
+                      preview: "    Const Banner As String = (demo match)",
+                    },
+                    {
+                      project: "Book1.xlsm",
+                      module: "Module2",
+                      line: 12,
+                      column: 5,
+                      length: message.query.length,
+                      preview: "    total = total + 1 (demo match)",
+                    },
+                  ],
+            truncated: false,
+            replaced:
+              message.type === "replaceAll"
+                ? message.targets
+                  ? message.targets.length
+                  : Math.max(0, 2 - (message.excludeTargets?.length ?? 0))
+                : 0,
+          });
+        }
       }
       // No git behind a plain browser, and the pane says so in its own empty state rather than
       // waiting out its budget: the demo answers noGit, or its fake repository under `?scm=1`.
@@ -924,6 +1137,7 @@ export function demoTransport(): HostTransport {
         send({
           ...DEFAULT_SETTINGS,
           languageWelcomeDismissed: currentSettings().languageWelcomeDismissed,
+          codeStyleWelcomeDismissed: currentSettings().codeStyleWelcomeDismissed,
           type: "setSettings",
         });
       }
@@ -936,6 +1150,52 @@ export function demoTransport(): HostTransport {
       // The demo has no engine; answering the recase requests empty keeps a keystroke an
       // ordinary keystroke. Smart Enter, Smart Tab, and loop sync are page-local and need no
       // answers at all, which also makes the demo the place they can be exercised without a host.
+      if (message.type === "requestFormMarkup") {
+        const proj = message.project ?? DEMO_PROJECT;
+        send({
+          type: "formMarkup",
+          moduleName: message.module,
+          project: proj,
+          markup:
+            `<Form ${message.module} 240x180 "${message.module}">\n` +
+            `    <CommandButton cmdFind 156,12 72x24 "Find Next">\n`,
+          reason: null,
+          form: {
+            caption: message.module,
+            width: 240,
+            height: 180,
+            insideWidth: 234,
+            insideHeight: 156,
+          },
+          controls: [
+            {
+              type: "CommandButton",
+              name: "cmdFind",
+              caption: "Find Next",
+              left: 156,
+              top: 12,
+              width: 72,
+              height: 24,
+            },
+          ],
+        });
+      }
+      if (message.type === "requestFormMarkupVocabulary") {
+        send({ type: "formMarkupVocabulary", kinds: [] });
+      }
+      if (message.type === "hostAction" && message.command === "deleteWatchRow") {
+        const targetExpr = message.arguments[1] ?? "";
+        const targetCtx = message.arguments[2] ?? "";
+        demoWatches = demoWatches.filter(
+          (w) => !(w.expression === targetExpr && (!targetCtx || w.context === targetCtx)),
+        );
+        send({
+          type: "setWatches",
+          stopped: demoWatchesStopped,
+          context: demoWatchesContext,
+          rows: demoWatches,
+        });
+      }
       if (message.type === "canonicalCase") {
         send({ type: "canonicalCaseResult", id: message.id, edits: [] });
       }

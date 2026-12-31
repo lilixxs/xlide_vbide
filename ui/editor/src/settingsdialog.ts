@@ -5,6 +5,8 @@
  */
 
 import { BADGE_CAPABLE_PANES, DEFAULT_PANE_BADGE_TYPE, PANE_TITLE_KEY } from "./badges.js";
+import { codeStylePresetDisplayName } from "./codestyledialog.js";
+import { RULES, resolveCodeStyleSettings } from "./codestyle/index.js";
 import { dismissPopups, registerPopupDisposer } from "./contextmenu.js";
 import "./i18nCatalog.js";
 import {
@@ -65,10 +67,10 @@ type SettingRowDefinition =
         | "language"
         | "editorFontFamily"
         | "indentGuideStyle"
-        | "blockLayout"
-        | "declareVariablePosition"
+        | "wordNavigation"
         | "explorerPersonalWorkbookMode"
         | "explorerFolderAutoCollapse"
+        | "explorerModuleAutoCollapse"
         | "callStackMode";
       category: SettingsCategory;
       kind: "choice";
@@ -80,19 +82,14 @@ type SettingRowDefinition =
     }
   | {
       key:
-        | "continueCommentOnNewline"
-        | "mirrorCommentSpacing"
-        | "insertOptionExplicit"
         | "treeFollowsEditor"
         | "explorerHideProblemBadges"
         | "editorHideTabProblemBadges"
         | "immediateFreeEditMode"
-        | "smartEnterOmitNextVariable"
-        | "smartEnterAutoOnErrorGoto0"
-        | "autoAlignAsKeywords"
         | "outlineAutoExpand"
         | "codeLens"
         | "minimap"
+        | "highlightOccurrences"
         | "vimMode"
         | "applyAttributesOnSave"
         | "updateCheckOnStart";
@@ -113,8 +110,7 @@ type SettingRowDefinition =
       detail?: string;
     }
   | {
-      key:
-        "editorZoom" | "uiFontSize" | "toolPaneFontSize" | "formatIndentSize" | "designerGridSize";
+      key: "editorZoom" | "uiFontSize" | "toolPaneFontSize" | "designerGridSize";
       category: SettingsCategory;
       kind: "number";
       label: string;
@@ -225,83 +221,25 @@ function buildOptions(): SettingRowDefinition[] {
       label: uiT("ui.vbide.settings.codeLens.label"),
       description: uiT("ui.vbide.settings.codeLens.description"),
     },
+    {
+      key: "highlightOccurrences",
+      category: "appearance",
+      kind: "toggle",
+      label: uiT("ui.vbide.settings.highlightOccurrences.label"),
+      description: uiT("ui.vbide.settings.highlightOccurrences.description"),
+    },
 
-    // Editor
+    // Editor (Code Style formatting, auto-styling & Smart Enter style live in the Code Style modal)
     {
-      key: "formatIndentSize",
-      category: "editor",
-      kind: "number",
-      label: uiT("ui.vbide.settings.indentSize.label"),
-      description: uiT("ui.vbide.settings.indentSize.description"),
-      min: 1,
-      max: 8,
-    },
-    {
-      key: "blockLayout",
+      key: "wordNavigation",
       category: "editor",
       kind: "choice",
-      label: uiT("ui.vbide.settings.blockLayout.label"),
-      description: uiT("ui.vbide.settings.blockLayout.description"),
+      label: uiT("ui.vbide.settings.wordNavigation.label"),
+      description: uiT("ui.vbide.settings.wordNavigation.description"),
       choices: [
-        { value: "comfy", label: uiT("ui.vbide.settings.blockLayout.comfy") },
-        { value: "compact", label: uiT("ui.vbide.settings.blockLayout.compact") },
+        { value: "wordStart", label: uiT("ui.vbide.settings.wordNavigation.wordStart") },
+        { value: "wordEnd", label: uiT("ui.vbide.settings.wordNavigation.wordEnd") },
       ],
-    },
-    {
-      key: "smartEnterOmitNextVariable",
-      category: "editor",
-      kind: "toggle",
-      label: uiT("ui.vbide.settings.smartEnterOmitNextVariable.label"),
-      description: uiT("ui.vbide.settings.smartEnterOmitNextVariable.description"),
-    },
-    {
-      key: "smartEnterAutoOnErrorGoto0",
-      category: "editor",
-      kind: "toggle",
-      label: uiT("ui.vbide.settings.smartEnterAutoOnErrorGoto0.label"),
-      description: uiT("ui.vbide.settings.smartEnterAutoOnErrorGoto0.description"),
-    },
-    {
-      key: "autoAlignAsKeywords",
-      category: "editor",
-      kind: "toggle",
-      label: uiT("ui.vbide.settings.autoAlignAsKeywords.label"),
-      description: uiT("ui.vbide.settings.autoAlignAsKeywords.description"),
-    },
-    {
-      key: "declareVariablePosition",
-      category: "editor",
-      kind: "choice",
-      label: uiT("ui.vbide.settings.declareVariablePosition.label"),
-      description: uiT("ui.vbide.settings.declareVariablePosition.description"),
-      choices: [
-        { value: "top", label: uiT("ui.vbide.settings.declareVariablePosition.top") },
-        {
-          value: "aboveUsage",
-          label: uiT("ui.vbide.settings.declareVariablePosition.aboveUsage"),
-        },
-      ],
-    },
-    {
-      key: "continueCommentOnNewline",
-      category: "editor",
-      kind: "toggle",
-      label: uiT("ui.vbide.settings.continueComment.label"),
-      description: uiT("ui.vbide.settings.continueComment.description"),
-    },
-    {
-      key: "mirrorCommentSpacing",
-      category: "editor",
-      kind: "toggle",
-      label: uiT("ui.vbide.settings.mirrorComment.label"),
-      description: uiT("ui.vbide.settings.mirrorComment.description"),
-    },
-    {
-      key: "insertOptionExplicit",
-      category: "editor",
-      kind: "toggle",
-      label: uiT("ui.vbide.settings.optionExplicit.label"),
-      description: uiT("ui.vbide.settings.optionExplicit.description"),
     },
     {
       key: "immediateFreeEditMode",
@@ -358,6 +296,21 @@ function buildOptions(): SettingRowDefinition[] {
           label: uiT("ui.vbide.settings.folderAutoCollapse.onEditorFollow"),
         },
         { value: "always", label: uiT("ui.vbide.settings.folderAutoCollapse.always") },
+      ],
+    },
+    {
+      key: "explorerModuleAutoCollapse",
+      category: "explorer",
+      kind: "choice",
+      label: uiT("ui.vbide.settings.moduleAutoCollapse.label"),
+      description: uiT("ui.vbide.settings.moduleAutoCollapse.description"),
+      choices: [
+        { value: "always", label: uiT("ui.vbide.settings.moduleAutoCollapse.always") },
+        {
+          value: "onEditorFollow",
+          label: uiT("ui.vbide.settings.moduleAutoCollapse.onEditorFollow"),
+        },
+        { value: "keepOpen", label: uiT("ui.vbide.settings.moduleAutoCollapse.keepOpen") },
       ],
     },
     {
@@ -582,6 +535,7 @@ export function openSettingsDialog(
   closed: () => void,
   onResetAll?: () => void,
   onOpenNativeOptions?: () => void,
+  onOpenCodeStyle?: () => void,
   settingsSync?: SettingsSyncClient,
 ): void {
   if (focusExistingModal("settings-backdrop", "#settings-card select, #settings-card input")) {
@@ -841,12 +795,109 @@ export function openSettingsDialog(
       parts.push("xlstart", "personal", "personal.xlsb", "personal.xlsm", "normal.dotm", "startup");
     } else if (option.key === "explorerFolderAutoCollapse") {
       parts.push("explorer.folderAutoCollapse", "folders");
+    } else if (option.key === "explorerModuleAutoCollapse") {
+      parts.push("explorer.moduleAutoCollapse", "modules", "procedures", "accordion");
+    } else if (option.key === "highlightOccurrences") {
+      parts.push(
+        "editor.highlightOccurrences",
+        "occurrencesHighlight",
+        "selectionHighlight",
+        "word",
+        "click",
+        "highlight",
+      );
+    } else if (option.key === "wordNavigation") {
+      parts.push(
+        "editor.wordNavigation",
+        "ctrl+right",
+        "ctrl+left",
+        "cursor",
+        "arrow",
+        "vbe",
+        "vscode",
+        "wordstart",
+        "wordend",
+      );
     }
     return parts.join(" ").toLowerCase();
   };
 
+  let insertedCodeStyleLauncher = false;
   for (const option of buildOptions()) {
     ensureSectionHeader(option.category);
+    if (option.category === "editor" && !insertedCodeStyleLauncher && onOpenCodeStyle) {
+      insertedCodeStyleLauncher = true;
+      const csRow = document.createElement("div");
+      csRow.className = "settings-row";
+      csRow.id = "setting-codeStyle-row";
+
+      const csText = document.createElement("div");
+      csText.className = "settings-text";
+
+      const csLabel = document.createElement("div");
+      csLabel.className = "settings-label";
+
+      const csDesc = document.createElement("div");
+      csDesc.className = "settings-description";
+
+      csText.append(csLabel, csDesc);
+
+      const csBtn = document.createElement("button");
+      csBtn.type = "button";
+      csBtn.id = "setting-open-codeStyle";
+      csBtn.dataset.sf = sf("xl-btn", "compact", "primary");
+      csBtn.addEventListener("click", () => {
+        dismiss();
+        onOpenCodeStyle();
+      });
+
+      csRow.append(csText, csBtn);
+
+      const refreshCodeStyleRow = (): void => {
+        const cs = currentSettings().codeStyle;
+        const enabled = Object.keys(resolveCodeStyleSettings(cs).rules).length;
+        const presetName = codeStylePresetDisplayName(cs);
+        csLabel.textContent = uiT("ui.vbide.settings.codeStyle.label");
+        csDesc.textContent = cs.enabled
+          ? uiT("ui.vbide.settings.codeStyle.description", {
+              preset: presetName,
+              enabled,
+              total: RULES.length,
+            })
+          : uiT("ui.vbide.settings.codeStyle.descriptionOff", {
+              preset: presetName,
+            });
+        csBtn.textContent = uiT("ui.vbide.settings.codeStyle.open");
+      };
+      refreshCodeStyleRow();
+      refreshers.push(refreshCodeStyleRow);
+
+      const csEntry = {
+        row: csRow,
+        category: "editor" as SettingsCategory,
+        text: [
+          "code style format indent size preset auto style align as option explicit",
+          "smart enter block layout comment spacing option explicit declare variable",
+          "wrapping blank lines casing keywords identifiers line endings",
+          csLabel.textContent ?? "",
+          csDesc.textContent ?? "",
+          csBtn.textContent ?? "",
+        ]
+          .join(" ")
+          .toLowerCase(),
+      };
+      optionRows.push(csEntry);
+      copyUpdaters.push(() => {
+        refreshCodeStyleRow();
+        const extra =
+          `${csLabel.textContent ?? ""} ${csDesc.textContent ?? ""} ${csBtn.textContent ?? ""}`.toLowerCase();
+        if (!csEntry.text.includes(extra)) {
+          csEntry.text = `${csEntry.text} ${extra}`;
+        }
+      });
+
+      rowsHost.appendChild(csRow);
+    }
     const row = document.createElement("div");
     row.className = "settings-row";
     const rowEntry = {
@@ -1085,7 +1136,7 @@ export function openSettingsDialog(
       toggle.id = `setting-${option.key}`;
 
       toggle.addEventListener("change", () => {
-        writeUiPreference(option.key, toggle.checked ? "true" : "false");
+        writeUiPreference(option.key, toggle.checked ? "true" : "false", { notify: true });
       });
 
       refreshers.push(() => {

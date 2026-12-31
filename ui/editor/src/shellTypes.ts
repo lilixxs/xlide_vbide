@@ -145,14 +145,30 @@ export interface ShellHandlers {
   canTurnOffRule(code: string): boolean;
   /** Whether an inline suppression makes sense for this code - false for the directive rule itself. */
   canSuppressRule(code: string): boolean;
+  /** Formats a diagnostic code with its localized rule title (`<title> (<code>)`) when available (#606). */
+  formatRuleLabel?(code: string): string;
   /** The developer asked for the analyzer rules dialog, focused on one rule when named. */
   openAnalysisRules(focusCode?: string): void;
   /** The developer entered a line in the Immediate panel. */
   evaluate(text: string): void;
   /** The developer expands or collapses an object in the Locals panel. */
   toggleLocal(index: number, expression: string, depth: number, context: string | null): void;
+  /** The developer expands or collapses an array or object in the Watch panel (#608). */
+  toggleWatch?(
+    index: number,
+    expression: string,
+    depth: number,
+    context?: string | null,
+    rootOrdinal?: number,
+  ): void;
+  /** The developer requested editing a specific top-level Watch row (#636). */
+  editWatch?(index: number, expression: string, context: string): void;
+  /** The developer requested deleting a specific top-level Watch row (#636). */
+  deleteWatch?(index: number, expression: string, context: string): void;
   /** The developer edited a variable value inline in the Locals panel during Break Mode (#549). */
   setLocalValue?(expression: string, value: string): Promise<{ ok: boolean; error?: string }>;
+  /** The developer clicked the status-bar Break-Mode Reset badge to review pending edits (#607). */
+  reviewBreakEdit?(): void;
   /** Which panel is showing, and whether the panel is open at all. */
   panelChanged(name: string, open: boolean): void;
   /** The developer selected a component in the explorer without opening it. */

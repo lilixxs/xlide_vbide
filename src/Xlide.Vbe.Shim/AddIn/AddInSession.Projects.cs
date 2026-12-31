@@ -43,7 +43,17 @@ internal sealed partial class AddInSession
         {
             ResyncFromModule();
             PublishProjects();
-            _analysis?.ForceReanalyse();
+
+            if (_analysis is null)
+            {
+                StartAnalysis();
+            }
+
+            else
+            {
+                _analysis.ForceReanalyse();
+            }
+
             return;
         }
 
@@ -124,7 +134,8 @@ internal sealed partial class AddInSession
         //
         // Noticing costs one line and is the difference between a product that will not do
         // something and a product that appears broken.
-        var outcome = ExecuteEditorCommand(command);
+        var forceEditorCaret = string.Equals(name, "addWatchAtCursor", StringComparison.Ordinal);
+        var outcome = ExecuteEditorCommand(command, forceEditorCaret: forceEditorCaret);
 
         if (!outcome.Ran)
         {
@@ -280,6 +291,26 @@ internal sealed partial class AddInSession
         );
     }
 
+    /// <summary>Returns true when VBE's ActiveVBProject already has identity <paramref name="projectId"/>.</summary>
+    private bool IsActiveVbeProject(string projectId)
+    {
+        try
+        {
+            using var activeProject = _editor.GetObject("ActiveVBProject");
+            return activeProject is not null
+                && string.Equals(
+                    ProjectReader.Identity(activeProject).Id,
+                    projectId,
+                    StringComparison.OrdinalIgnoreCase
+                );
+        }
+
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Makes one open file's project the editor's active one, so a command that acts on the
     /// ACTIVE project acts on the file the developer named. Answers whether it moved; a name
@@ -306,6 +337,323 @@ internal sealed partial class AddInSession
         {
             Log.Warn($"command: {display} could not be made active, {ex.Message}");
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Aims VBE7's <c>ActiveCodePane</c> and selection for <c>AddWatch</c> or <c>QuickWatch</c>
+    /// and synchronously restores the paused Break-Mode pane and selection once the modal dialog
+    /// returns (#636).
+    /// </summary>
+    private WatchPaneRestoreScope? PreparePaneForWatchCommand(int command, bool inBreakNow, bool forceEditorCaret)
+    {
+        if (!inBreakNow)
+        {
+            SyncCaretToPane(useSelection: true, preserveBreakSelection: false);
+            return null;
+        }
+
+        string? savedModule = null;
+        string? savedProjectId = null;
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+
+        try
+        {
+            using var activePane = _editor.GetObject("ActiveCodePane");
+
+            if (activePane is not null)
+            {
+                Span<int> was = stackalloc int[4];
+                activePane.InvokeInt32s("GetSelection", was);
+                s0 = was[0];
+                s1 = was[1];
+                s2 = was[2];
+                s3 = was[3];
+
+                using var activeMod = activePane.GetObject("CodeModule");
+                using var activeComp = activeMod?.GetObject("Parent");
+                savedModule = activeComp?.GetString("Name");
+                using var activeColl = activeComp?.GetObject("Collection");
+                using var activeProj = activeColl?.GetObject("Parent");
+                savedProjectId = activeProj is null ? null : ProjectReader.Identity(activeProj).Id;
+            }
+        }
+
+        catch
+        {
+            // Best-effort snapshot; restore below is guarded.
+        }
+
+        var restoreScope = savedModule is not null && s0 >= 1
+            ? new WatchPaneRestoreScope(this, savedModule, savedProjectId, s0, s1, s2, s3)
+            : null;
+
+        try
+        {
+            var surface = _editorSurface;
+            var hasSurfaceSelection = surface is not null
+                && (surface.CaretLine != surface.CaretEndLine || surface.CaretColumn != surface.CaretEndColumn);
+            var (pausedModule, pausedProjectId, pausedProcedure, pausedLine) = ResolveActivePausedWatchFrame();
+
+            var useSurfaceCaret = command == VbeCommands.Command.QuickWatch
+                || forceEditorCaret
+                || hasSurfaceSelection
+                || IsSurfaceCaretInPausedProcedure(surface, pausedModule, pausedProjectId, pausedProcedure);
+
+            if (useSurfaceCaret && surface?.Module is { } surfModule)
+            {
+                using var targetPane = FindCodePane(surfModule, _shownProject);
+
+                if (targetPane is not null)
+                {
+                    ActivatePaneIfDifferent(targetPane, surfModule, _shownProject);
+                    var startLine = MapSurfaceLineToNativeIfDeferred(
+                        _shownProject,
+                        surface.Project,
+                        surfModule,
+                        surface.CaretLine
+                    );
+                    var endLine = MapSurfaceLineToNativeIfDeferred(
+                        _shownProject,
+                        surface.Project,
+                        surfModule,
+                        surface.CaretEndLine
+                    );
+                    var (vbeStartCol, vbeEndCol) = ToVbeByteSelection(
+                        targetPane,
+                        startLine,
+                        surface.CaretColumn,
+                        endLine,
+                        surface.CaretEndColumn
+                    );
+                    targetPane.Invoke("SetSelection", startLine, vbeStartCol, endLine, vbeEndCol);
+                }
+            }
+
+            else if (pausedModule is not null && pausedLine >= 1)
+            {
+                // Watch panel `+ Add` with no editor selection while the reading caret is outside
+                // the paused procedure: anchor VBE7's ActiveCodePane at column 1 of the paused
+                // frame's line so Add Watch defaults Context to the paused procedure (#636).
+                using var pausedPane = FindCodePane(pausedModule, pausedProjectId ?? _shownProject);
+
+                if (pausedPane is not null)
+                {
+                    ActivatePaneIfDifferent(pausedPane, pausedModule, pausedProjectId ?? _shownProject);
+                    pausedPane.Invoke("SetSelection", pausedLine, 1, pausedLine, 1);
+                }
+            }
+        }
+
+        catch (Exception ex)
+        {
+            Log.Warn($"watch: could not aim pane before watch dialog ({ex.Message})");
+        }
+
+        return restoreScope;
+    }
+
+    private (string? Module, string? ProjectId, string? Procedure, int Line) ResolveActivePausedWatchFrame()
+    {
+        if (_callStackFrames.Count > 0)
+        {
+            var idx = Math.Clamp(_breakStop.ViewingFrameIndex, 0, _callStackFrames.Count - 1);
+            var frame = _callStackFrames[idx];
+            var nativeLine = idx < _callStackNativeLines.Count
+                && _callStackNativeLines[idx] is { } nl and >= 1 ? nl : (frame.Line ?? 0);
+
+            if (!string.IsNullOrWhiteSpace(frame.Module))
+            {
+                var frameProjId = !string.IsNullOrWhiteSpace(frame.Project)
+                    ? ProjectIdFromDisplay(frame.Project)
+                    : (_breakStop.TrueStop?.ProjectId ?? _shownProject);
+                var line = nativeLine >= 1
+                    ? nativeLine
+                    : ResolveProcedureStartLine(frame.Module, frameProjId, frame.Procedure);
+                return (frame.Module, frameProjId, frame.Procedure, line);
+            }
+        }
+
+        if (_breakStop.TrueStop is { } stop)
+        {
+            var proc = _breakStop.TrueStopProcedure;
+
+            if (string.IsNullOrWhiteSpace(proc))
+            {
+                proc = ReadProcedureOfNativeLine(stop.Module, stop.ProjectId ?? _shownProject, stop.Line);
+            }
+
+            return (stop.Module, stop.ProjectId ?? _shownProject, proc, stop.Line);
+        }
+
+        return (null, null, null, 0);
+    }
+
+    private bool IsSurfaceCaretInPausedProcedure(
+        EditorSurface? surface,
+        string? pausedModule,
+        string? pausedProjectId,
+        string? pausedProcedure
+    )
+    {
+        if (
+            surface?.Module is not { } surfModule
+            || string.IsNullOrWhiteSpace(pausedModule)
+            || string.IsNullOrWhiteSpace(pausedProcedure)
+            || !string.Equals(surfModule, pausedModule, StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return false;
+        }
+
+        if (
+            _shownProject is not null
+            && pausedProjectId is not null
+            && !string.Equals(_shownProject, pausedProjectId, StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return false;
+        }
+
+        var nativeLine = MapSurfaceLineToNativeIfDeferred(
+            _shownProject,
+            surface.Project,
+            surfModule,
+            surface.CaretLine
+        );
+        var caretProc = ReadProcedureOfNativeLine(surfModule, _shownProject, nativeLine);
+        return !string.IsNullOrWhiteSpace(caretProc)
+            && string.Equals(caretProc, pausedProcedure, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string? ReadProcedureOfNativeLine(string moduleName, string? projectId, int nativeLine)
+    {
+        if (nativeLine < 1)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var comp = FindComponent(moduleName, projectId, out _);
+            using var codeMod = comp?.GetObject("CodeModule");
+            return codeMod
+                ?.CallToString("ProcOfLine", nativeLine, 0)
+                ?.Trim();
+        }
+
+        catch
+        {
+            return null;
+        }
+    }
+
+    private int ResolveProcedureStartLine(string moduleName, string? projectId, string? procedureName)
+    {
+        if (string.IsNullOrWhiteSpace(procedureName))
+        {
+            return 0;
+        }
+
+        try
+        {
+            using var comp = FindComponent(moduleName, projectId, out _);
+            var source = comp is null ? null : ProjectReader.ReadSource(comp);
+
+            if (string.IsNullOrEmpty(source))
+            {
+                return 0;
+            }
+
+            var escaped = Regex.Escape(procedureName.Trim());
+            var pattern = new Regex(
+                $@"^\s*(?:(?:Public|Private|Friend|Static)\s+)*(?:Sub|Function|Property\s+(?:Get|Let|Set))\s+{escaped}\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant
+            );
+            var lines = source.Split('\n');
+
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (pattern.IsMatch(lines[i]))
+                {
+                    return i + 1;
+                }
+            }
+        }
+
+        catch
+        {
+            // Fall through to 0.
+        }
+
+        return 0;
+    }
+
+    private void ActivatePaneIfDifferent(DispatchObject pane, string moduleName, string? projectId)
+    {
+        var matchesActive = false;
+        using var activePane = _editor.GetObject("ActiveCodePane");
+
+        if (activePane is not null)
+        {
+            using var activeMod = activePane.GetObject("CodeModule");
+            using var activeComp = activeMod?.GetObject("Parent");
+            var activeName = activeComp?.GetString("Name");
+            using var activeColl = activeComp?.GetObject("Collection");
+            using var activeProj = activeColl?.GetObject("Parent");
+            var activeProjId = activeProj is null ? null : ProjectReader.Identity(activeProj).Id;
+            matchesActive = string.Equals(activeName, moduleName, StringComparison.OrdinalIgnoreCase)
+                && (projectId is null || string.Equals(activeProjId, projectId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!matchesActive)
+        {
+            pane.Invoke("Show");
+            _editor.SetObject("ActiveCodePane", pane);
+        }
+    }
+
+    private sealed class WatchPaneRestoreScope(
+        AddInSession session,
+        string module,
+        string? projectId,
+        int startLine,
+        int startCol,
+        int endLine,
+        int endCol
+    ) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+
+            if (!session._inBreak || session.EffectiveProjectMode() != BreakMode)
+            {
+                return;
+            }
+
+            try
+            {
+                using var pane = session.FindCodePane(module, projectId ?? session._shownProject);
+
+                if (pane is not null)
+                {
+                    session.ActivatePaneIfDifferent(pane, module, projectId ?? session._shownProject);
+                    pane.Invoke("SetSelection", startLine, startCol, endLine, endCol);
+                }
+            }
+
+            catch
+            {
+                // Module or line changed while the modal was open.
+            }
         }
     }
 
@@ -365,16 +713,18 @@ internal sealed partial class AddInSession
                 }
             }
 
-            var endLine = useSelection ? surface.CaretEndLine : surface.CaretLine;
+            var startLine = MapSurfaceLineToNativeIfDeferred(_shownProject, surface.Project, module, surface.CaretLine);
+            var rawEndLine = useSelection ? surface.CaretEndLine : surface.CaretLine;
+            var endLine = MapSurfaceLineToNativeIfDeferred(_shownProject, surface.Project, module, rawEndLine);
             var endColumn = useSelection ? surface.CaretEndColumn : surface.CaretColumn;
             var (vbeStartColumn, vbeEndColumn) = ToVbeByteSelection(
                 pane,
-                surface.CaretLine,
+                startLine,
                 surface.CaretColumn,
                 endLine,
                 endColumn
             );
-            pane.Invoke("SetSelection", surface.CaretLine, vbeStartColumn, endLine, vbeEndColumn);
+            pane.Invoke("SetSelection", startLine, vbeStartColumn, endLine, vbeEndColumn);
         }
 
         catch (Exception ex)
@@ -635,6 +985,13 @@ internal sealed partial class AddInSession
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _projectVbaNames = new(
         StringComparer.OrdinalIgnoreCase
     );
+    private readonly Dictionary<nint, (
+        string ProjectId,
+        string Display,
+        bool HadSavedPath,
+        bool TearingDown
+    )> _projectComIdentities = [];
+    private readonly Dictionary<string, bool?> _lastPublishedSavedByDisplay = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Puts the current workbook, module and mode on the title bar.
@@ -748,8 +1105,30 @@ internal sealed partial class AddInSession
 
         // A refusing collection changes nothing: the strip keeps its last picture and the
         // tracker's recovery republishes it.
-        if (ReadOpenModules() is { } modules)
+        if (ReadOpenModules(out var sawUnindexedProject) is { } modules)
         {
+            // Saving a never-saved workbook (Save As) changes its VBProject identity from a COM
+            // handle (`vbaproject#...`) to its new file path without changing component counts.
+            // Refresh the project map before building the strip so the new display name and
+            // saved state resolve immediately instead of stranding stale names (#658).
+            if (sawUnindexedProject)
+            {
+                PublishProjects();
+
+                if (_shownProject is { Length: > 0 } && !_projectNames.ContainsKey(_shownProject))
+                {
+                    if (ActivePaneSelection() is { ProjectId: { Length: > 0 } activeProjId })
+                    {
+                        _shownProject = activeProjId;
+                    }
+                }
+
+                if (ReadOpenModules(out _) is { } refreshedModules)
+                {
+                    modules = refreshedModules;
+                }
+            }
+
             // Whether anything was live is read BEFORE the prune empties the table: the
             // empty-workspace branch below is what tells the page, and pruning first would
             // leave nothing for its condition to see.
@@ -776,6 +1155,33 @@ internal sealed partial class AddInSession
                     .ToArray())
                 {
                     _designerFingerprints.Remove(fpKey);
+                }
+            }
+
+            if (_designerMarkupPublished.Count > 0 || _deferredDesignerMarkup.Count > 0)
+            {
+                var liveDesignerProjectKeys = _projectNames.Keys
+                    .Concat(_projectNames.Values)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var pubKey in _designerMarkupPublished.ToArray())
+                {
+                    var sep = pubKey.IndexOf('\0', StringComparison.Ordinal);
+
+                    if (sep > 0 && !liveDesignerProjectKeys.Contains(pubKey[..sep]))
+                    {
+                        _designerMarkupPublished.Remove(pubKey);
+                    }
+                }
+
+                foreach (var defKey in _deferredDesignerMarkup.Keys.ToArray())
+                {
+                    var sep = defKey.IndexOf('\0', StringComparison.Ordinal);
+
+                    if (sep > 0 && !liveDesignerProjectKeys.Contains(defKey[..sep]))
+                    {
+                        _deferredDesignerMarkup.Remove(defKey);
+                    }
                 }
             }
 
@@ -874,7 +1280,9 @@ internal sealed partial class AddInSession
             // text; with none remembered there is nothing safe to take, and the baseline waits.
             string? SavedTextOf(string module, string? display) =>
                 surface.HasUnwritten(module, display)
-                    ? (_writtenModules.TryGetValue(WrittenKey(module, display), out var held) ? held : null)
+                    ? (_writtenModules.TryGetValue(WrittenKey(module, display), out var held)
+                        ? held
+                        : surface.NativeBaselineOf(module, display))
                     : CurrentTextOf(module, display);
 
             // One module, one answer. The dot used to be a workbook fact worn by every tab the
@@ -895,15 +1303,29 @@ internal sealed partial class AddInSession
                 {
                     saved = WorkbookSaved(display);
                     savedByProject[display] = saved;
+                    _lastPublishedSavedByDisplay[display] = saved;
                 }
 
-                // Unreadable must not invent a dot, and a saved workbook has nothing unsaved in it.
-                // A clean moment is also when a baseline is the saved truth, so it is taken here.
+                // Unreadable must not invent a dot, and a saved workbook has nothing unsaved in it
+                // unless this tab holds unwritten/break-deferred edits that have not reached
+                // CodeModule yet (#607). A clean moment is also when the saved baseline is taken.
                 if (saved != false)
                 {
-                    if (saved == true && SavedTextOf(module, display) is { } clean)
+                    if (saved == true)
                     {
-                        _savedBaselines[BaselineKey(display, module)] = clean;
+                        if (SavedTextOf(module, display) is { } clean)
+                        {
+                            _savedBaselines[BaselineKey(display, module)] = clean;
+                        }
+
+                        if (
+                            surface.HasUnwritten(module, display)
+                            && CurrentTextOf(module, display) is { } pendingText
+                            && _savedBaselines.TryGetValue(BaselineKey(display, module), out var cleanBaseline)
+                        )
+                        {
+                            return !string.Equals(pendingText, cleanBaseline, StringComparison.Ordinal);
+                        }
                     }
 
                     return false;
@@ -1217,29 +1639,288 @@ internal sealed partial class AddInSession
         return on;
     }
 
-    private const long WorkbookSavedCacheTtlMilliseconds = 500;
-    private readonly Dictionary<string, (bool? Saved, long At)> _workbookSavedCache = new(
-        StringComparer.OrdinalIgnoreCase
-    );
+    private readonly WorkbookSavedCache _workbookSavedCache = new();
 
-    private void InvalidateWorkbookSavedCache(string? display = null)
-    {
-        if (string.IsNullOrEmpty(display))
-        {
-            _workbookSavedCache.Clear();
-            return;
-        }
+    private void NoteWorkbookSaveRequested() => _workbookSavedCache.NoteSaveRequested(Environment.TickCount64);
 
-        _workbookSavedCache.Remove(display);
-    }
+    private void InvalidateWorkbookSavedCache(string? display = null) => _workbookSavedCache.Invalidate(display);
 
     private void ForgetWorkbookSavedCache(HashSet<string> liveDisplays)
     {
-        foreach (var name in _workbookSavedCache.Keys
-            .Where(name => !liveDisplays.Contains(name))
-            .ToList())
+        _workbookSavedCache.ForgetOutside(liveDisplays);
+
+        foreach (var stale in _lastPublishedSavedByDisplay.Keys
+            .Where(d => !liveDisplays.Contains(d))
+            .ToArray())
         {
-            _workbookSavedCache.Remove(name);
+            _lastPublishedSavedByDisplay.Remove(stale);
+        }
+    }
+
+    /// <summary>
+    /// Checks cached/throttled <c>Workbook.Saved</c> state for workbooks with open tabs during the
+    /// 1000ms idle poll tier, calling <see cref="PublishModules"/> only when an external save or
+    /// external workbook edit actually flipped a workbook's saved state (#658).
+    /// </summary>
+    private void WatchSavedStateOnIdle()
+    {
+        if (_editorSurface is not { OpenDocuments.Count: > 0 } surface)
+        {
+            return;
+        }
+
+        HashSet<string>? checkedDisplays = null;
+
+        foreach (var (_, project) in surface.OpenDocuments)
+        {
+            if (string.IsNullOrEmpty(project))
+            {
+                continue;
+            }
+
+            checkedDisplays ??= new(StringComparer.OrdinalIgnoreCase);
+
+            if (!checkedDisplays.Add(project))
+            {
+                continue;
+            }
+
+            var currentSaved = WorkbookSaved(project);
+
+            if (!_lastPublishedSavedByDisplay.TryGetValue(project, out var lastSaved) || currentSaved != lastSaved)
+            {
+                PublishModules();
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Migrates all session-owned state, tabs, baselines, breakpoints, and open Monaco models in
+    /// place when a live <c>VBProject</c> changes identity/display name (such as <c>Book1</c> -&gt;
+    /// <c>Saved.xlsm</c> on <c>Save As</c>) (#658).
+    /// </summary>
+    private void AdoptProjectRename(string oldId, string oldDisplay, string newId, string newDisplay)
+    {
+        Log.Info($"project: '{oldDisplay}' ({oldId}) saved as '{newDisplay}' ({newId}); migrating state");
+
+        _projectNames[newId] = newDisplay;
+
+        if (!string.Equals(oldId, newId, StringComparison.OrdinalIgnoreCase))
+        {
+            if (_projectVbaNames.TryRemove(oldId, out var vbaName))
+            {
+                _projectVbaNames[newId] = vbaName;
+            }
+
+            if (string.Equals(_shownProject, oldId, StringComparison.OrdinalIgnoreCase))
+            {
+                _shownProject = newId;
+            }
+
+            if (string.Equals(_lastNativeActive.Project, oldId, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastNativeActive = (_lastNativeActive.Module, newId);
+            }
+
+            if (string.Equals(_propertiesProject, oldId, StringComparison.OrdinalIgnoreCase))
+            {
+                _propertiesProject = newId;
+            }
+
+            if (_changeLogs.Remove(oldId, out var log))
+            {
+                _changeLogs[newId] = log;
+            }
+
+            for (var i = 0; i < _designerTabs.Count; i++)
+            {
+                if (string.Equals(_designerTabs[i].ProjectId, oldId, StringComparison.OrdinalIgnoreCase))
+                {
+                    var mod = _designerTabs[i].Module;
+                    _designerTabs[i] = (mod, newId);
+
+                    if (_designerFingerprints.Remove(DesignerFingerprintKey(oldId, mod), out var fp))
+                    {
+                        _designerFingerprints[DesignerFingerprintKey(newId, mod)] = fp;
+                    }
+                }
+            }
+
+            if (
+                _activeDesignerTab is { } activeDes
+                && string.Equals(activeDes.ProjectId, oldId, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                _activeDesignerTab = (activeDes.Module, newId);
+            }
+
+            for (var i = 0; i < _historyTabs.Count; i++)
+            {
+                if (string.Equals(_historyTabs[i].ProjectId, oldId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _historyTabs[i] = _historyTabs[i] with { ProjectId = newId };
+                }
+            }
+
+            if (
+                _activeHistoryTab is { } activeHist
+                && string.Equals(activeHist.ProjectId, oldId, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                _activeHistoryTab = activeHist with { ProjectId = newId };
+            }
+
+            for (var i = 0; i < _pqTabs.Count; i++)
+            {
+                if (string.Equals(_pqTabs[i].ProjectId, oldId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _pqTabs[i] = _pqTabs[i] with { ProjectId = newId };
+                }
+            }
+
+            if (
+                _activePqTab is { } activePq
+                && string.Equals(activePq.ProjectId, oldId, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                _activePqTab = activePq with { ProjectId = newId };
+            }
+
+            if (_pendingBreakpointRestores.Count > 0)
+            {
+                var rekeyed = _pendingBreakpointRestores
+                    .Select(
+                        e => string.Equals(e.ProjectId, oldId, StringComparison.OrdinalIgnoreCase)
+                            ? (e.Component, (string?)newId, e.Line)
+                            : e
+                    )
+                    .ToList();
+                _pendingBreakpointRestores.Clear();
+
+                foreach (var entry in rekeyed)
+                {
+                    _pendingBreakpointRestores.Enqueue(entry);
+                }
+            }
+
+            for (var i = 0; i < _deferredBreakpointRestores.Count; i++)
+            {
+                if (string.Equals(_deferredBreakpointRestores[i].ProjectId, oldId, StringComparison.OrdinalIgnoreCase))
+                {
+                    var e = _deferredBreakpointRestores[i];
+                    _deferredBreakpointRestores[i] = (e.Component, newId, e.Line);
+                }
+            }
+
+            if (_pendingUserBreakpointToggles.Count > 0)
+            {
+                var rekeyedToggles = _pendingUserBreakpointToggles
+                    .Select(
+                        e => string.Equals(e.ProjectId, oldId, StringComparison.OrdinalIgnoreCase)
+                            ? (e.Component, (string?)newId, e.Line)
+                            : e
+                    )
+                    .ToList();
+                _pendingUserBreakpointToggles.Clear();
+
+                foreach (var entry in rekeyedToggles)
+                {
+                    _pendingUserBreakpointToggles.Enqueue(entry);
+                }
+            }
+
+            if (
+                _returnAfterDeferredRestore is { } ret
+                && string.Equals(ret.ProjectId, oldId, StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                _returnAfterDeferredRestore = (ret.Component, newId, ret.Line, ret.Column);
+            }
+
+            AdoptTestProjectRename(oldId, newId, newDisplay);
+            AdoptFolderProjectRename(oldId, newId);
+            AdoptTagsProjectRename(oldId, newId, newDisplay);
+            AdoptAttributeProjectRename(oldId, newId);
+        }
+
+        static void RekeyDisplayPrefix<TValue>(
+            Dictionary<string, TValue> map,
+            string fromDisplay,
+            string toDisplay,
+            Func<TValue, TValue>? transform = null
+        )
+        {
+            if (string.Equals(fromDisplay, toDisplay, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            var prefix = fromDisplay + "\0";
+
+            foreach (var (k, val) in map.ToArray())
+            {
+                if (k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    map.Remove(k);
+                    var nextKey = toDisplay.ToLowerInvariant() + k[fromDisplay.Length..];
+                    map[nextKey] = transform is not null ? transform(val) : val;
+                }
+            }
+        }
+
+        if (!string.Equals(oldDisplay, newDisplay, StringComparison.Ordinal))
+        {
+            RekeyDisplayPrefix(_savedBaselines, oldDisplay, newDisplay);
+            RekeyDisplayPrefix(_writtenModules, oldDisplay, newDisplay);
+            RekeyDisplayPrefix(_breakpoints, oldDisplay, newDisplay, rec => rec with { Project = newDisplay });
+            RekeyDisplayPrefix(_saidAboutWrite, oldDisplay, newDisplay);
+            RekeyDisplayPrefix(_saidAboutConversion, oldDisplay, newDisplay);
+
+            if (_autoSaveRead.Remove(oldDisplay, out var autoSave))
+            {
+                _autoSaveRead[newDisplay] = autoSave;
+            }
+
+            InvalidateWorkbookSavedCache(oldDisplay);
+            InvalidateWorkbookSavedCache(newDisplay);
+            _lastPublishedSavedByDisplay.Remove(oldDisplay);
+            _editorSurface?.AdoptProjectRename(oldDisplay, newDisplay);
+        }
+
+        foreach (var pubKey in _designerMarkupPublished.ToArray())
+        {
+            var sep = pubKey.IndexOf('\0', StringComparison.Ordinal);
+
+            if (sep <= 0)
+            {
+                continue;
+            }
+
+            var head = pubKey[..sep];
+
+            if (string.Equals(head, oldId, StringComparison.OrdinalIgnoreCase))
+            {
+                _designerMarkupPublished.Remove(pubKey);
+                _designerMarkupPublished.Add(newId + pubKey[sep..]);
+            }
+
+            else if (string.Equals(head, oldDisplay, StringComparison.OrdinalIgnoreCase))
+            {
+                _designerMarkupPublished.Remove(pubKey);
+                _designerMarkupPublished.Add(newDisplay + pubKey[sep..]);
+            }
+        }
+
+        foreach (var (defKey, entry) in _deferredDesignerMarkup.ToArray())
+        {
+            var sep = defKey.IndexOf('\0', StringComparison.Ordinal);
+
+            if (sep > 0 && string.Equals(defKey[..sep], oldDisplay, StringComparison.OrdinalIgnoreCase))
+            {
+                _deferredDesignerMarkup.Remove(defKey);
+                _deferredDesignerMarkup[newDisplay + defKey[sep..]] = (entry.Module, newDisplay);
+            }
         }
     }
 
@@ -1252,12 +1933,9 @@ internal sealed partial class AddInSession
     {
         var now = Environment.TickCount64;
 
-        if (
-            _workbookSavedCache.TryGetValue(display, out var cached)
-            && now - cached.At < WorkbookSavedCacheTtlMilliseconds
-        )
+        if (_workbookSavedCache.TryGet(display, now, out var cached))
         {
-            return cached.Saved;
+            return cached;
         }
 
         try
@@ -1279,7 +1957,7 @@ internal sealed partial class AddInSession
                 saved = project?.GetBool("Saved");
             }
 
-            _workbookSavedCache[display] = (saved, now);
+            _workbookSavedCache.Store(display, saved, now);
             return saved;
         }
 
@@ -1354,8 +2032,12 @@ internal sealed partial class AddInSession
     /// open. What the collection cannot be trusted with is a member that has just died, so a dead
     /// member is skipped rather than taking the list with it.
     /// </summary>
-    private List<(string Name, string? Project)>? ReadOpenModules()
+    private List<(string Name, string? Project)>? ReadOpenModules() => ReadOpenModules(out _);
+
+    private List<(string Name, string? Project)>? ReadOpenModules(out bool sawUnindexedProject)
     {
+        sawUnindexedProject = false;
+
         try
         {
             using var panes = _editor.GetObject("CodePanes");
@@ -1398,7 +2080,14 @@ internal sealed partial class AddInSession
                             // matched no tab and quietly did nothing: clicking Sheet1 under
                             // VBAProject 01 left whatever was already open on screen, which
                             // reads as the click landing on the wrong workbook (2026-08-08).
-                            owner = DisplayFromProjectId(ProjectReader.Identity(project).Id);
+                            var projectId = ProjectReader.Identity(project).Id;
+
+                            if (!_projectNames.IsEmpty && !_projectNames.ContainsKey(projectId))
+                            {
+                                sawUnindexedProject = true;
+                            }
+
+                            owner = DisplayFromProjectId(projectId);
                         }
                     }
 
@@ -1461,6 +2150,8 @@ internal sealed partial class AddInSession
     /// </summary>
     private void OnSurfaceFocused()
     {
+        NoteSurfaceFocusConfirmed();
+
         if (HostApp.Name != "excel" || _publishedCaptions is null)
         {
             return;
@@ -1646,6 +2337,8 @@ internal sealed partial class AddInSession
             return;
         }
 
+        using var activityScope = HostActivity.Enter("publishProjects");
+
         try
         {
             using var projects = _editor.GetObject("VBProjects");
@@ -1670,15 +2363,35 @@ internal sealed partial class AddInSession
              * anything to disambiguate FROM. The names are then reused below rather than read
              * again, so the tree, the title bar and every id-to-name lookup agree on one spelling.
              */
-            var displays = new List<string>(projectCount);
+            var displays = new List<string?>(projectCount);
+            var tearingDown = new bool[projectCount];
 
             for (var i = 1; i <= projectCount; i++)
             {
                 using var project = projects!.GetItem(i);
-                displays.Add(project is null ? "VBAProject" : WorkbookDisplayName(project));
+
+                if (project is null)
+                {
+                    displays.Add(null);
+                    continue;
+                }
+
+                var comId = ProjectReader.ComIdentityOf(project);
+                var savedPath = ProjectReader.SavedPathOf(project);
+
+                if (IsTearingDownClosedProject(project, comId, savedPath))
+                {
+                    tearingDown[i - 1] = true;
+                    displays.Add(null);
+                    continue;
+                }
+
+                displays.Add(WorkbookDisplayName(project));
             }
 
             var shared = displays
+                .Where(name => name is not null)
+                .Select(name => name!)
                 .GroupBy(name => name, StringComparer.OrdinalIgnoreCase)
                 .Where(group => group.Count() > 1)
                 .Select(group => group.Key)
@@ -1689,6 +2402,12 @@ internal sealed partial class AddInSession
 
             foreach (var name in displays)
             {
+                if (name is null)
+                {
+                    numbered.Add("VBAProject");
+                    continue;
+                }
+
                 if (!shared.Contains(name))
                 {
                     numbered.Add(name);
@@ -1706,6 +2425,8 @@ internal sealed partial class AddInSession
             var live = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var readable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var locked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var liveComIds = new HashSet<nint>();
+            var sawProjectRename = false;
 
             for (var i = 1; i <= projectCount; i++)
             {
@@ -1717,9 +2438,60 @@ internal sealed partial class AddInSession
                     continue;
                 }
 
-                var identity = ProjectReader.Identity(project).Id;
+                var comId = ProjectReader.ComIdentityOf(project);
                 var savedPath = ProjectReader.SavedPathOf(project);
+
+                if (tearingDown[i - 1] || IsTearingDownClosedProject(project, comId, savedPath))
+                {
+                    if (comId != 0)
+                    {
+                        liveComIds.Add(comId);
+
+                        if (_projectComIdentities.TryGetValue(comId, out var prevTear))
+                        {
+                            _projectComIdentities[comId] = (
+                                prevTear.ProjectId,
+                                prevTear.Display,
+                                prevTear.HadSavedPath,
+                                TearingDown: true
+                            );
+                        }
+                    }
+
+                    shapeValid = false;
+                    shape.Append("|-");
+                    continue;
+                }
+
+                var identity = ProjectReader.Identity(project).Id;
                 var display = numbered[i - 1];
+
+                if (comId != 0)
+                {
+                    liveComIds.Add(comId);
+
+                    if (
+                        _projectComIdentities.TryGetValue(comId, out var prevIdentity)
+                        && !prevIdentity.TearingDown
+                        && _projectNames.ContainsKey(prevIdentity.ProjectId)
+                        && (savedPath is { Length: > 0 }
+                            || string.Equals(prevIdentity.ProjectId, identity, StringComparison.OrdinalIgnoreCase))
+                        && (!string.Equals(prevIdentity.ProjectId, identity, StringComparison.OrdinalIgnoreCase)
+                            || !string.Equals(prevIdentity.Display, display, StringComparison.Ordinal))
+                    )
+                    {
+                        AdoptProjectRename(prevIdentity.ProjectId, prevIdentity.Display, identity, display);
+                        sawProjectRename = true;
+                    }
+
+                    _projectComIdentities[comId] = (
+                        identity,
+                        display,
+                        HadSavedPath: !string.IsNullOrEmpty(savedPath),
+                        TearingDown: false
+                    );
+                }
+
                 var projectName = project.GetString("Name");
                 var ignored = IsProjectIgnored(identity, display, projectName);
                 var startup = StartupProjectClassifier.IsStartupProject(
@@ -1744,7 +2516,10 @@ internal sealed partial class AddInSession
                 if (ProjectReader.IsLocked(project))
                 {
                     locked.Add(identity);
-                    shape.Append("|-");
+                    shape
+                        .Append('|')
+                        .Append(identity)
+                        .Append(":-");
                     tree.Add(new SurfaceProject(display, [], Locked: true, Ignored: ignored, Startup: startup));
                     continue;
                 }
@@ -1818,6 +2593,8 @@ internal sealed partial class AddInSession
                     {
                         shape
                             .Append('|')
+                            .Append(identity)
+                            .Append(':')
                             .Append(componentCount)
                             .Append(':')
                             .Append(lastRawName);
@@ -1872,12 +2649,31 @@ internal sealed partial class AddInSession
             // the rest of the session - and anything that trusted "the tree knows this one"
             // went on trusting it, which is how a ghost file called VBAProject kept appearing
             // in the Tests pane after a close (measured 2026-08-20).
+            foreach (var staleCom in _projectComIdentities.Keys
+                .Where(id => !liveComIds.Contains(id))
+                .ToList())
+            {
+                _projectComIdentities.Remove(staleCom);
+            }
+
+            var closedAnyProject = false;
+
             foreach (var stale in _projectNames.Keys
                 .Where(id => !live.Contains(id))
                 .ToList())
             {
-                _projectNames.TryRemove(stale, out _);
+                if (_projectNames.TryRemove(stale, out var closedDisplay))
+                {
+                    closedAnyProject = true;
+                    PruneClosedProjectRuntimeState(stale, closedDisplay);
+                }
+
                 _projectVbaNames.TryRemove(stale, out _);
+            }
+
+            if (closedAnyProject)
+            {
+                EnsureActiveProjectIsLive();
             }
 
             var readableKey = string.Join("\0", readable.OrderBy(id => id, StringComparer.OrdinalIgnoreCase));
@@ -1892,12 +2688,247 @@ internal sealed partial class AddInSession
             // pane hears about either: its own picture is merged per analysis snapshot, and
             // neither event produces one.
             ReconcileTestFiles(readable);
+
+            if (sawProjectRename)
+            {
+                PublishModules();
+                PublishProperties();
+                _analysis?.Reanalyse();
+            }
         }
 
         catch (Exception ex)
         {
             Log.Error("explorer: the project tree could not be read", ex);
         }
+    }
+
+    /// <summary>
+    /// Detects a <c>VBProject</c> that VBE7 retains in <c>VBProjects</c> for a message-pump beat
+    /// right after its host workbook/document closes. During teardown, a previously saved project
+    /// loses its <c>FileName</c> (falling back to <c>vbaproject#&lt;comId&gt;</c> /
+    /// <c>VBAProject</c>), and an unsaved document loses its document module. Skipping it prevents
+    /// both ghost <c>VBAProject</c> tree flashes and false <c>Save As</c> project renames.
+    /// </summary>
+    private bool IsTearingDownClosedProject(DispatchObject project, nint comId, string? savedPath)
+    {
+        if (!string.IsNullOrEmpty(savedPath))
+        {
+            return false;
+        }
+
+        if (comId != 0 && _projectComIdentities.TryGetValue(comId, out var prev))
+        {
+            if (prev.TearingDown)
+            {
+                return true;
+            }
+
+            if (prev.HadSavedPath)
+            {
+                return true;
+            }
+
+            if (!ProjectReader.IsLocked(project))
+            {
+                var fallbackName = project.GetString("Name") ?? "VBAProject";
+
+                if (
+                    !prev.Display.StartsWith(fallbackName, StringComparison.OrdinalIgnoreCase)
+                    && UnsavedWorkbookName(project) is null
+                )
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (!ProjectReader.IsLocked(project))
+        {
+            using var comps = project.GetObject("VBComponents");
+
+            if (comps is null || (HostApp.Name is "excel" or "word" && comps.GetInt32("Count") == 0))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves a live, unlocked, non-tearing-down <c>VBProject</c> for operations that mutate
+    /// project structure (such as <see cref="ImmediateEvaluator"/> mounting its scratch module).
+    /// Right after a workbook closes, VBE7 can leave <c>ActiveVBProject</c> pointing at the dying
+    /// closed project for a beat, and calling <c>VBComponents.Add</c> on it access-violates inside
+    /// <c>VBE7.DLL</c>. Caller owns and disposes the returned <see cref="DispatchObject"/>.
+    /// </summary>
+    private DispatchObject? ResolveLiveWritableProject()
+    {
+        try
+        {
+            var active = _editor.GetObject("ActiveVBProject");
+
+            if (active is not null)
+            {
+                var activeComId = ProjectReader.ComIdentityOf(active);
+                var activeSavedPath = ProjectReader.SavedPathOf(active);
+
+                if (
+                    !ProjectReader.IsLocked(active) && !IsTearingDownClosedProject(active, activeComId, activeSavedPath)
+                )
+                {
+                    return active;
+                }
+
+                active.Dispose();
+            }
+
+            using var projects = _editor.GetObject("VBProjects");
+            var count = projects?.GetInt32("Count") ?? 0;
+            DispatchObject? fallback = null;
+
+            for (var i = 1; i <= count; i++)
+            {
+                var candidate = projects!.GetItem(i);
+
+                if (candidate is null)
+                {
+                    continue;
+                }
+
+                var comId = ProjectReader.ComIdentityOf(candidate);
+                var savedPath = ProjectReader.SavedPathOf(candidate);
+
+                if (ProjectReader.IsLocked(candidate) || IsTearingDownClosedProject(candidate, comId, savedPath))
+                {
+                    candidate.Dispose();
+                    continue;
+                }
+
+                var id = ProjectReader.Identity(candidate).Id;
+
+                if (
+                    _shownProject is { Length: > 0 }
+                    && string.Equals(id, _shownProject, StringComparison.OrdinalIgnoreCase)
+                )
+                {
+                    fallback?.Dispose();
+                    TrySetActiveProject(candidate);
+                    return candidate;
+                }
+
+                if (fallback is null)
+                {
+                    fallback = candidate;
+                }
+
+                else
+                {
+                    candidate.Dispose();
+                }
+            }
+
+            if (fallback is not null)
+            {
+                TrySetActiveProject(fallback);
+            }
+
+            return fallback;
+        }
+
+        catch (Exception ex)
+        {
+            Log.Info($"project: could not resolve live writable project ({ex.GetType().Name})");
+            return null;
+        }
+    }
+
+    private void TrySetActiveProject(DispatchObject project)
+    {
+        try
+        {
+            _editor.SetObject("ActiveVBProject", project);
+        }
+
+        catch (Exception)
+        {
+            // Best-effort re-aim when the previous ActiveVBProject is tearing down.
+        }
+    }
+
+    private void EnsureActiveProjectIsLive()
+    {
+        using var _ = ResolveLiveWritableProject();
+
+        if (_shownProject is { Length: > 0 } && !_projectNames.ContainsKey(_shownProject))
+        {
+            _shownProject = ActivePaneSelection()?.ProjectId;
+        }
+    }
+
+    /// <summary>
+    /// Clears transient VBE runtime state (native breakpoints, write baselines, and queued
+    /// breakpoint toggles) for a workbook that has closed, so reopening the workbook in the same
+    /// session starts clean and allows the UI's persisted breakpoints to re-arm in VBE7 (#637).
+    /// </summary>
+    private void PruneClosedProjectRuntimeState(string closedProjectId, string closedDisplay)
+    {
+        _deferredBreakpointRestores.RemoveAll(
+            entry => string.Equals(entry.ProjectId, closedProjectId, StringComparison.OrdinalIgnoreCase)
+        );
+
+        if (_pendingBreakpointRestores.Count > 0)
+        {
+            var kept = _pendingBreakpointRestores
+                .Where(e => !string.Equals(e.ProjectId, closedProjectId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            _pendingBreakpointRestores.Clear();
+
+            foreach (var entry in kept)
+            {
+                _pendingBreakpointRestores.Enqueue(entry);
+            }
+        }
+
+        if (_pendingUserBreakpointToggles.Count > 0)
+        {
+            var keptToggles = _pendingUserBreakpointToggles
+                .Where(e => !string.Equals(e.ProjectId, closedProjectId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            _pendingUserBreakpointToggles.Clear();
+
+            foreach (var entry in keptToggles)
+            {
+                _pendingUserBreakpointToggles.Enqueue(entry);
+            }
+        }
+
+        if (
+            string.IsNullOrEmpty(closedDisplay)
+            || _projectNames.Values.Any(v => string.Equals(v, closedDisplay, StringComparison.OrdinalIgnoreCase))
+        )
+        {
+            return;
+        }
+
+        var prefix = closedDisplay + "\0";
+
+        static void RemoveByPrefix<TValue>(Dictionary<string, TValue> map, string keyPrefix)
+        {
+            foreach (var key in map.Keys
+                .Where(k => k.StartsWith(keyPrefix, StringComparison.OrdinalIgnoreCase))
+                .ToArray())
+            {
+                map.Remove(key);
+            }
+        }
+
+        RemoveByPrefix(_breakpoints, prefix);
+        RemoveByPrefix(_writtenModules, prefix);
+        RemoveByPrefix(_savedBaselines, prefix);
+        RemoveByPrefix(_saidAboutWrite, prefix);
+        RemoveByPrefix(_saidAboutConversion, prefix);
     }
 
     /// <summary>The project whose password prompt needs the native Project Explorer.</summary>

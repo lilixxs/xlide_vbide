@@ -277,7 +277,7 @@ internal partial interface IUIAutomationElementArray
 [Guid("4042c624-389c-4afc-a630-9df854a541fc")]
 internal partial interface IUIAutomationTreeWalker
 {
-    // 1..10
+    // 1..11
     [PreserveSig]
     int GetParentElement(nint element, out nint parent);
 
@@ -307,6 +307,9 @@ internal partial interface IUIAutomationTreeWalker
 
     [PreserveSig]
     int GetNextSiblingElementBuildCache(nint element, nint request, out nint next);
+
+    [PreserveSig]
+    int GetPreviousSiblingElementBuildCache(nint element, nint request, out nint previous);
 }
 
 /// <summary>IUIAutomationSelectionPattern. Which row a list has selected.</summary>
@@ -327,6 +330,25 @@ internal partial interface IUIAutomationSelectionItemPattern
     // 1
     [PreserveSig]
     int Select();
+}
+
+/// <summary>IUIAutomationExpandCollapsePattern. Expanding or collapsing a tree-list row.</summary>
+[GeneratedComInterface]
+[Guid("619be086-1f4e-4ee4-bafa-210128738730")]
+internal partial interface IUIAutomationExpandCollapsePattern
+{
+    // 1..4
+    [PreserveSig]
+    int Expand();
+
+    [PreserveSig]
+    int Collapse();
+
+    [PreserveSig]
+    int GetCurrentExpandCollapseState(out int state);
+
+    [PreserveSig]
+    int GetCachedExpandCollapseState(out int state);
 }
 
 /// <summary>IUIAutomationScrollPattern. Moving a list by a line, and putting it back.</summary>
@@ -545,6 +567,9 @@ internal static class UiAutomationIds
     /// <summary>TreeScope_Element: the element alone.</summary>
     public const int ElementScope = 1;
 
+    /// <summary>TreeScope_Children: the element's immediate children without descending into grandchildren.</summary>
+    public const int Children = 2;
+
     /// <summary>AutomationElementMode_None: cached values only, no live element behind them.</summary>
     public const int ElementModeNone = 0;
     public const int ElementModeFull = 1;
@@ -557,8 +582,10 @@ internal static class UiAutomationIds
     public static readonly Guid SelectionItemPattern = new("a8efa66a-0fda-421a-9194-38021f3578ea");
     public static readonly Guid ScrollPattern = new("88f4d42a-e881-459d-a77c-73bbbb7e02dc");
 
-    /// <summary>ScrollAmount_NoAmount and ScrollAmount_SmallIncrement; UIA_ScrollPatternNoScroll.</summary>
+    /// <summary>ScrollAmount values and UIA_ScrollPatternNoScroll.</summary>
+    public const int ScrollSmallDecrement = 1;
     public const int ScrollNoAmount = 2;
+    public const int ScrollLargeIncrement = 3;
     public const int ScrollSmallIncrement = 4;
     public const double NoScroll = -1;
 
@@ -571,10 +598,13 @@ internal static class UiAutomationIds
     public const int BoundingRectangleProperty = 30001;
     public const int NativeWindowHandleProperty = 30020;
 
-    /// <summary>UIA_ExpandCollapsePatternId, its state property, and the state's Expanded value.</summary>
+    /// <summary>UIA_ExpandCollapsePatternId, its interface, its state property, and its state values.</summary>
     public const int ExpandCollapsePatternId = 10005;
+    public static readonly Guid ExpandCollapsePattern = new("619be086-1f4e-4ee4-bafa-210128738730");
     public const int ExpandCollapseStateProperty = 30070;
+    public const int Collapsed = 0;
     public const int Expanded = 1;
+    public const int LeafNode = 3;
 
     /// <summary>UIA_ControlTypePropertyId.</summary>
     public const int ControlTypeProperty = 30003;

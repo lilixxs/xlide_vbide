@@ -127,10 +127,17 @@
     color: $color.text;
   }
 
+  .bookmark-remove:focus-visible {
+    opacity: 1;
+    color: $color.text;
+    @include xl-focus-ring-rules();
+  }
+
   /* Wave 3 QoL styles */
 
   .explorer-views-top {
     @include xl-flex-center-rules;
+    min-width: 0;
     gap: 4px;
   }
 
@@ -178,10 +185,15 @@
     @include xl-focus-ring-strong-rules();
   }
 
+  #quickopen-backdrop {
+    align-items: flex-start;
+    padding-block-start: min(14vh, 96px);
+  }
+
   #quickopen-card {
     padding: 12px;
     width: min(520px, calc(100vw - 32px));
-    max-height: min(460px, calc(100vh - 64px));
+    max-height: min(460px, calc(100vh - min(14vh, 96px) - 24px));
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -189,6 +201,7 @@
 
   #quickopen-list {
     @include xl-scroll-list-rules();
+    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
   }
@@ -222,18 +235,6 @@
     font-size: 11px;
     color: $color.muted;
     @include xl-truncate-rules();
-  }
-
-  .search-group {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    width: 100%;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    text-align: start;
-    cursor: pointer;
   }
 
   .search-group-name {
@@ -336,6 +337,7 @@
   }
 
   .analysis-rules-toolbar {
+    flex: 0 0 auto;
     display: flex;
     flex-wrap: wrap;
     align-items: center;

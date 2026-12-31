@@ -27,6 +27,25 @@ internal sealed partial class AddInSession
     /// </summary>
     private void FollowActivePane(IReadOnlyList<CodePane> panes)
     {
+        if (_nativeVbeMode)
+        {
+            _nativeReturnBanner?.Follow(_frame, visible: _frame != 0 && Win32.IsWindowVisible(_frame));
+            return;
+        }
+
+        // Stand down while an Immediate evaluation or test run owns Application.Run in RunMode
+        // (for example `Workbooks.Open` creating VbaWindows before VBA storage streams finish
+        // binding, which raises VBE7's "Error accessing file" modal if probed mid-open).
+        // Break-mode stops are handled by UpdateDebugState(), and EvaluateImmediateCoreBody /
+        // TestRunService catch up the active pane as soon as Application.Run returns.
+        if ((_immediateEvaluationBusy || _testsRunning) && !_inBreak)
+        {
+            PlaceSurfaceFast();
+            return;
+        }
+
+        using var activityScope = HostActivity.Enter("followActivePane");
+
         try
         {
             var pane = panes.FirstOrDefault(p => p.IsVisible && !IsEphemeralComponent(p.Component));
@@ -197,6 +216,17 @@ internal sealed partial class AddInSession
             return false;
         }
 
+        // If the user explicitly assigned this exact chord to any custom keybinding (including
+        // chords like Shift+F9, Ctrl+F2, Ctrl+Shift+S, or Ctrl+PageDown that default host rules
+        // would otherwise claim), forward it directly to the editor page (#588).
+        var pressedChord = KeybindingChord.Format(virtualKey, shift, control, alt: false);
+
+        if (KeybindingChord.IsChordClaimed(pressedChord, _settings.EditorKeybindings))
+        {
+            Log.Verbose($"key: {pressedChord} claimed by user custom keybinding; forwarding to page");
+            return false;
+        }
+
         // Keys the surface owns are claimed here, before the host is asked about them. F1 opens the
         // host's help, and a key that reaches the host is gone: the browser's hook is the only place
         // it can be taken, and taking it means the command has to be asked for rather than left to
@@ -245,18 +275,28 @@ internal sealed partial class AddInSession
                 + $" -> {command.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
         );
 
-        var outcome = ExecuteEditorCommand(command);
+        // Claim the accelerator synchronously so WebView2 suppresses browser defaults (such as F5
+        // reload), then run the host command on the next message-loop turn outside WebView2's
+        // AcceleratorKeyPressed COM callback so modal dialogs or nested pumps cannot deadlock
+        // WebView2 (#580).
+        var capturedCommand = command;
+        _editorSurface?.RunOnHostThread(
+            () =>
+            {
+                var outcome = ExecuteEditorCommand(capturedCommand);
 
-        // Compile's key says what its button says. The other claimed keys keep the native
-        // editor's manners, where a key that does not apply is simply not answered.
-        if (
-            !outcome.Ran
-            && command == VbeCommands.Command.Compile
-            && RefusalWords("compile", command, outcome.Detail) is { } words
-        )
-        {
-            _editorSurface?.Notify(words);
-        }
+                // Compile's key says what its button says. The other claimed keys keep the native
+                // editor's manners, where a key that does not apply is simply not answered.
+                if (
+                    !outcome.Ran
+                    && capturedCommand == VbeCommands.Command.Compile
+                    && RefusalWords("compile", capturedCommand, outcome.Detail) is { } words
+                )
+                {
+                    _editorSurface?.Notify(words);
+                }
+            }
+        );
 
         return true;
     }
@@ -317,9 +357,11 @@ internal sealed partial class AddInSession
             return false;
         }
 
+        var canonicalDefault = KeybindingChord.Normalize(defaultKeys);
+
         if (
             keybindings.TryGetValue(hotkeyId, out var custom)
-            && !string.Equals(custom.Trim(), defaultKeys, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(KeybindingChord.Normalize(custom), canonicalDefault, StringComparison.OrdinalIgnoreCase)
         )
         {
             return true;
@@ -329,7 +371,11 @@ internal sealed partial class AddInSession
         {
             if (
                 !string.Equals(pair.Key, hotkeyId, StringComparison.Ordinal)
-                && string.Equals(pair.Value.Trim(), defaultKeys, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(
+                    KeybindingChord.Normalize(pair.Value),
+                    canonicalDefault,
+                    StringComparison.OrdinalIgnoreCase
+                )
             )
             {
                 return true;
@@ -394,12 +440,18 @@ internal sealed partial class AddInSession
     /// two of these is exactly how the toolbar's toggle came to set a breakpoint that was never
     /// drawn: the bookkeeping was on the key path and the button went straight at the command.
     /// </summary>
-    private VbeCommands.CommandRun ExecuteEditorCommand(int command, bool skipDesignerApply = false)
+    private VbeCommands.CommandRun ExecuteEditorCommand(
+        int command,
+        bool skipDesignerApply = false,
+        bool forceEditorCaret = false
+    )
     {
         if (command == 0)
         {
             return VbeCommands.CommandRun.No("no such command");
         }
+
+        using var activityScope = HostActivity.Enter("command", CommandPhaseName(command));
 
         // The Object Browser is ours (developer, 2026-08-05): a floating themed window of our
         // own over the typelib catalog, outside the canvas. The native window - which cannot
@@ -410,27 +462,135 @@ internal sealed partial class AddInSession
             return VbeCommands.CommandRun.Ok("the palette was opened");
         }
 
-        // The editor runs what the module holds, and acts on its own caret. Both are brought up to
-        // date here, at the one moment it matters: running code the developer has not finished
-        // typing is worse than a short pause before it starts. A toolbar button also takes focus
-        // off the surface, which is when the two carets are furthest apart.
-        _editorSurface?.FlushEdits();
+        // Reset and Design Mode end the paused session first; deferred break-mode edits flush
+        // immediately once VBA returns to Design Mode (never pre-flush or prompt before Reset, #607).
+        var endsBreakSession = command is VbeCommands.Command.Reset or VbeCommands.Command.DesignMode;
+        var modeBeforeCommand = EffectiveProjectMode();
 
-        if (
-            _editorSurface?.HasRefusedEdits == true
-            && command is VbeCommands.Command.Run
-                or VbeCommands.Command.StepInto
-                or VbeCommands.Command.StepOver
-                or VbeCommands.Command.StepOut
-                or VbeCommands.Command.RunToCursor
-                or VbeCommands.Command.Compile
-                or VbeCommands.Command.Save
-        )
+        if (_inBreak && modeBeforeCommand == DesignMode)
         {
-            const string pending =
-                "Code changes have not reached VBA. Reset to apply them before running, stepping, compiling or saving.";
-            _editorSurface.Notify(pending);
-            return VbeCommands.CommandRun.No(pending);
+            // VBA already left Break Mode before the 150ms poll ran (for example right after an
+            // external or rapid Reset); clear break state and flush pending edits cleanly now.
+            UpdateDebugState();
+        }
+
+        var inBreakNow = _inBreak || modeBeforeCommand == BreakMode;
+
+        var isExecutionStep = command is VbeCommands.Command.Run
+            or VbeCommands.Command.StepInto
+            or VbeCommands.Command.StepOver
+            or VbeCommands.Command.StepOut
+            or VbeCommands.Command.RunToCursor
+            or VbeCommands.Command.SetNextStatement;
+
+        var needsGhostQuiesce = inBreakNow
+            && (endsBreakSession
+                || isExecutionStep
+                || command is VbeCommands.Command.Break or VbeCommands.Command.Compile or VbeCommands.Command.Save);
+
+        if (needsGhostQuiesce)
+        {
+            // Cancel and pause background cross-thread UIA walks of VBE7's Locals/Watches ghost
+            // palettes BEFORE writing Break-Mode CodeModule diffs or executing Reset/Step/Continue.
+            // Overlapping VBE7's Reset stack-frame teardown or single-step dispatch with an active
+            // cross-thread UIA walk can hang or crash Excel (#638) or latch single-step (#607).
+            _ghostReaders?.PauseAndCancel();
+
+            if (endsBreakSession)
+            {
+                _deferredDebugCommands.Clear();
+                _returnAfterDeferredRestore = null;
+
+                if (command == VbeCommands.Command.Reset)
+                {
+                    _resetPendingUntilMs = Environment.TickCount64 + 1500;
+                    _ghostReaders?.ClearLocalsReadings();
+                }
+            }
+        }
+
+        var formatBeforeSaveRestore = _formatBeforeSaveBreakRestore;
+        _formatBeforeSaveBreakRestore = null;
+
+        if (!endsBreakSession)
+        {
+            if (
+                inBreakNow && _editorSurface?.HasPendingEdits == true
+                && command is VbeCommands.Command.Run
+                    or VbeCommands.Command.StepInto
+                    or VbeCommands.Command.StepOver
+                    or VbeCommands.Command.StepOut
+                    or VbeCommands.Command.RunToCursor
+                    or VbeCommands.Command.SetNextStatement
+                    or VbeCommands.Command.Compile
+                    or VbeCommands.Command.Save
+            )
+            {
+                if (
+                    !TryCommitDeferredBreakEdits(
+                        out var blockingModule,
+                        out var blockingProject,
+                        out var blockingReason
+                    )
+                )
+                {
+                    // If automatic Format-on-Save during Break Mode rewrote existing Dim/header lines
+                    // that VBE7 refuses without Reset, skip the automatic reformat instead of blocking
+                    // Ctrl+S with a Reset prompt; the user's own safe edits were already committed (#607).
+                    if (
+                        command == VbeCommands.Command.Save
+                        && skipDesignerApply
+                        && formatBeforeSaveRestore is { } restore
+                        && string.Equals(blockingModule, restore.Module, StringComparison.OrdinalIgnoreCase)
+                        && (restore.Project is null
+                            || blockingProject is null
+                            || string.Equals(blockingProject, restore.Project, StringComparison.OrdinalIgnoreCase))
+                        && _editorSurface.PendingDocuments().Count == 1
+                    )
+                    {
+                        Log.Info(
+                            $"save: skipping Break Mode Format-on-Save for '{restore.Module}' ({blockingReason}) so Ctrl+S stays in Break Mode"
+                        );
+                        _editorSurface.Sync(restore.Module, restore.Project, restore.Baseline, clearUnwritten: true);
+                        _runtimeResetRequired.Remove(WrittenKey(restore.Module, restore.Project));
+                        RefreshBreakDebugStatus();
+                    }
+
+                    else
+                    {
+                        const string pending =
+                            "Code changes have not reached VBA. Reset to apply them before running, stepping, compiling or saving.";
+                        var followUp = command switch
+                        {
+                            VbeCommands.Command.Save => "save",
+                            VbeCommands.Command.Compile => "compile",
+                            _ => null
+                        };
+                        _ghostReaders?.Resume();
+                        _editorSurface.ConfirmBreakEdit(
+                            blockingModule ?? _editorSurface.Module ?? "module",
+                            blockingProject,
+                            blockingReason,
+                            followUp
+                        );
+                        return VbeCommands.CommandRun.No(pending);
+                    }
+                }
+            }
+
+            else if (!inBreakNow)
+            {
+                // The editor runs what the module holds, and acts on its own caret. Both are brought up to
+                // date here, at the one moment it matters: running code the developer has not finished
+                // typing is worse than a short pause before it starts. A toolbar button also takes focus
+                // off the surface, which is when the two carets are furthest apart.
+                _editorSurface?.FlushEdits();
+            }
+        }
+
+        else if (!inBreakNow)
+        {
+            _editorSurface?.FlushEdits();
         }
 
         if (
@@ -442,34 +602,48 @@ internal sealed partial class AddInSession
                 && (_pendingBreakpointRestores.Count > 0
                     || _pendingUserBreakpointToggles.Count > 0
                     || _deferredBreakpointRestores.Count > 0
-                    || _selectionToPutBack is not null || _breakpointTogglePostedThisTick)
+                    || _selectionToPutBack is not null
+                        || _breakpointTogglePostedThisTick
+                        || (!_executingDeferredDebugCommand && _deferredDebugCommands.Count > 0))
         )
         {
             // FlushEdits(), an earlier write, or a deferred background module still has
             // breakpoint restores to arm before SyncCaretToPane() and execution.
-            _deferredDebugCommand = (command, skipDesignerApply);
+            _deferredDebugCommands.Enqueue((command, skipDesignerApply));
             UpdatePolling();
             return VbeCommands.CommandRun.Ok("waiting for pending breakpoint restore");
         }
 
         if (command == VbeCommands.Command.Reset)
         {
-            _deferredDebugCommand = null;
+            _deferredDebugCommands.Clear();
             _returnAfterDeferredRestore = null;
         }
 
-        var needsSelection = command is VbeCommands.Command.QuickWatch or VbeCommands.Command.AddWatch;
-        var needsCaret = needsSelection
-            || command is VbeCommands.Command.RunToCursor
-                or VbeCommands.Command.SetNextStatement
-                || (command is VbeCommands.Command.Run
-                    or VbeCommands.Command.StepInto
-                    or VbeCommands.Command.StepOver
-                    && !_inBreak);
+        // Capture the observed pane BEFORE SyncCaretToPane runs so SetNextStatement and caller-frame
+        // stepping baseline against the pre-command selection (#573).
+        var preStepObservedPane = isExecutionStep ? (_breakStop.LastObservedPane ?? _breakStop.TrueStop) : null;
+
+        var isWatchDialogCommand = command is VbeCommands.Command.QuickWatch or VbeCommands.Command.AddWatch;
+
+        if (
+            inBreakNow && isWatchDialogCommand && _editorSurface?.Module is { } watchModule
+            && _editorSurface.HasUnwritten(watchModule, _editorSurface.Project)
+        )
+        {
+            TryCommitDeferredBreakEditsForModule(watchModule, _editorSurface.Project);
+        }
+
+        var needsCaret = command is VbeCommands.Command.RunToCursor
+            or VbeCommands.Command.SetNextStatement
+            || (command is VbeCommands.Command.Run
+                or VbeCommands.Command.StepInto
+                or VbeCommands.Command.StepOver
+                && !_inBreak);
 
         if (needsCaret)
         {
-            SyncCaretToPane(useSelection: needsSelection, preserveBreakSelection: needsSelection);
+            SyncCaretToPane();
         }
 
         // Run with a designer tab holding the active slot runs THE FORM - the editor's own F5
@@ -577,8 +751,35 @@ internal sealed partial class AddInSession
             return VbeCommands.CommandRun.Ok("the Power Query tab applies, then saves");
         }
 
-        // When saving from an active Power Query or Designer tab across multiple open workbooks,
-        // activate that tab's project first so VBE's File -> Save persists the right workbook.
+        if (
+            command == VbeCommands.Command.Save && !skipDesignerApply && _settings.CodeStyle?.Enabled != false
+                && _settings.CodeStyle?.AutoStyle?.FormatOnSave
+                == true
+                && _activeDesignerTab is null
+                && _activePqTab is null
+                && !_pqModalOpen
+                && _editorSurface?.Module is { Length: > 0 } formatModule
+        )
+        {
+            var formatDisplay = DisplayFromProjectId(_shownProject);
+
+            if (inBreakNow && _editorSurface.TextOf(formatModule, formatDisplay) is { } preFormatText)
+            {
+                _formatBeforeSaveBreakRestore = (formatModule, formatDisplay, preFormatText);
+            }
+
+            if (_editorSurface.RequestFormatBeforeSave(formatModule, formatDisplay))
+            {
+                Log.Info($"save: requesting Code Style format-on-save for '{formatModule}' before workbook save");
+                return VbeCommands.CommandRun.Ok("formatting active module before save");
+            }
+
+            _formatBeforeSaveBreakRestore = null;
+        }
+
+        // When saving across multiple open workbooks, ensure VBE's ActiveVBProject matches the
+        // active tab's workbook (Power Query, Designer, or Code) so VBE's File -> Save persists
+        // the right workbook instead of another open project such as PERSONAL.XLSB (#658).
         var saveProjectId = _shownProject;
 
         if (command == VbeCommands.Command.Save)
@@ -603,6 +804,15 @@ internal sealed partial class AddInSession
                 {
                     ActivateProject(designDisp);
                 }
+            }
+
+            else if (
+                saveProjectId is { Length: > 0 }
+                && DisplayFromProjectId(saveProjectId) is { Length: > 0 } shownDisp
+                && !IsActiveVbeProject(saveProjectId)
+            )
+            {
+                ActivateProject(shownDisp);
             }
         }
 
@@ -668,18 +878,32 @@ internal sealed partial class AddInSession
             _designModeBefore = VbeCommands.HostIsInDesignMode(_editor);
         }
 
-        var isExecutionStep = command is VbeCommands.Command.Run
-            or VbeCommands.Command.StepInto
-            or VbeCommands.Command.StepOver
-            or VbeCommands.Command.StepOut
-            or VbeCommands.Command.RunToCursor
-            or VbeCommands.Command.SetNextStatement;
-
-        if (isExecutionStep && CallStackReader.IsProbing)
+        if (
+            (isExecutionStep || endsBreakSession)
+            && (CallStackReader.IsProbing || _ghostReaders?.IsReadInFlight() == true
+                || (!_executingDeferredDebugCommand && !endsBreakSession && _deferredDebugCommands.Count > 0))
+        )
         {
-            _deferredDebugCommand = (command, skipDesignerApply);
-            UpdatePolling();
-            return VbeCommands.CommandRun.Ok("deferred while Call Stack probe finishes");
+            _ghostReaders?.PauseAndCancel();
+
+            if (
+                CallStackReader.IsProbing || _ghostReaders?.IsReadInFlight() == true
+                || (!_executingDeferredDebugCommand && !endsBreakSession && _deferredDebugCommands.Count > 0)
+            )
+            {
+                _deferredDebugCommands.Enqueue((command, skipDesignerApply));
+                UpdatePolling();
+                return VbeCommands.CommandRun.Ok(
+                    CallStackReader.IsProbing
+                        ? "deferred while Call Stack probe finishes"
+                        : "deferred while Locals/Watches read finishes"
+                );
+            }
+        }
+
+        if (inBreakNow && isExecutionStep)
+        {
+            ReleaseGhostPaletteThreadFocus();
         }
 
         if (
@@ -690,16 +914,62 @@ internal sealed partial class AddInSession
                 or VbeCommands.Command.RunToCursor
         )
         {
+            _resetPendingUntilMs = 0;
             NoteExecutionLaunch();
         }
+
+        if (inBreakNow && endsBreakSession)
+        {
+            _resetPendingUntilMs = Environment.TickCount64 + 1500;
+            _ghostReaders?.PauseAndCancel();
+            _ghostReaders?.ClearLocalsReadings();
+        }
+
+        var standingDialogsBeforeWatch = isWatchDialogCommand
+            ? Diagnostics.DialogWatch
+                .Dialogs()
+                .Select(row => row.Window)
+                .ToHashSet(StringComparer.Ordinal)
+            : null;
+        var watchPaneRestore = isWatchDialogCommand
+            ? PreparePaneForWatchCommand(command, inBreakNow, forceEditorCaret)
+            : null;
 
         var outcome = VbeCommands.Execute(_editor, command);
         var ran = outcome.Ran;
 
+        if (!ran && watchPaneRestore is not null)
+        {
+            watchPaneRestore.Dispose();
+            watchPaneRestore = null;
+        }
+
         if (ran && isExecutionStep)
         {
-            _pendingDebugStep = true;
-            _pendingDebugStepAt = Environment.TickCount64;
+            _lastLocalsKey = null;
+            _ghostReaders?.InvalidateTail();
+
+            if (inBreakNow && command != VbeCommands.Command.SetNextStatement)
+            {
+                _editorSurface?.ShowCurrentLine(null);
+            }
+
+            _breakStop.NoteExecutionStep(
+                Environment.TickCount64,
+                isSetNextStatement: command == VbeCommands.Command.SetNextStatement,
+                preStepObservedPane: preStepObservedPane,
+                isRunToCursor: command == VbeCommands.Command.RunToCursor
+            );
+        }
+
+        if (ran && (isExecutionStep || command is VbeCommands.Command.Reset or VbeCommands.Command.Break))
+        {
+            ScheduleReclaimStolenFocus();
+        }
+
+        if (ran && command == VbeCommands.Command.ShowNextStatement && _inBreak)
+        {
+            RevealTrueBreakStop();
         }
 
         // A COMPILE ERROR IS FOLLOWED TO ITS LINE. The editor answers Compile with a modal and,
@@ -858,14 +1128,66 @@ internal sealed partial class AddInSession
             _analysis?.Reanalyse();
         }
 
+        if (!ran && endsBreakSession)
+        {
+            _resetPendingUntilMs = 0;
+
+            if (_inBreak)
+            {
+                _ghostReaders?.Resume();
+            }
+        }
+
+        else if (ran && command == VbeCommands.Command.Reset)
+        {
+            if (EffectiveProjectMode() != BreakMode)
+            {
+                _resetPendingUntilMs = 0;
+                UpdateDebugState();
+            }
+
+            else
+            {
+                // VBE7 posted Reset onto its message queue; arm the 16ms fast poll so
+                // UpdateDebugState flushes deferred Break-Mode edits on the next pump turn
+                // without waking GhostReaderThread while Reset tears down the stack frame (#638).
+                _resyncPanePolls = Math.Max(_resyncPanePolls, 2);
+                UpdatePolling();
+            }
+        }
+
+        // VBE7's Add Watch, Edit Watch, and Quick Watch commands post WM_COMMAND and return
+        // before the #32770 modal opens (~50ms later), whereas References runs synchronously.
+        // Watch off-thread for the modal to open and close before restoring the Break-Mode
+        // selection, invalidating tail caches, refreshing GhostReaderThread in both Design Mode
+        // and Break Mode, and reclaiming keyboard focus from off-screen ghost palettes (#636, #639).
+        if (isWatchDialogCommand)
+        {
+            if (ran && standingDialogsBeforeWatch is not null)
+            {
+                WatchModalWatchDialogOutcome(standingDialogsBeforeWatch, watchPaneRestore);
+            }
+
+            else
+            {
+                watchPaneRestore?.Dispose();
+            }
+        }
+
+        else if (command == VbeCommands.Command.References)
+        {
+            ScheduleReclaimStolenFocus();
+        }
+
         // A save just cleaned the workbook - but the flag flips a beat AFTER the command
-        // returns, so one immediate republish read the old value and the dot lingered. The
-        // next few polls re-derive it; the change-key keeps the repeats free.
+        // returns because VBE posts Save asynchronously. Open the post-save settle window so
+        // an immediate pre-save `Saved = false` read never poisons the 500 ms cache, and arm
+        // fast resync polls so the dot clears on the first tick after Excel finishes saving (#658).
         if (ran && command == VbeCommands.Command.Save)
         {
-            InvalidateWorkbookSavedCache();
+            NoteWorkbookSaveRequested();
             PublishModules();
-            _resyncPanePolls = Math.Max(_resyncPanePolls, 3);
+            _resyncPanePolls = Math.Max(_resyncPanePolls, 5);
 
             // SAVING EXPORTS. The folder a project keeps under source control always equals the
             // last saved workbook, so somebody on the folder with another editor sees an ordinary
@@ -874,10 +1196,13 @@ internal sealed partial class AddInSession
             ExportForSourceControl(saveProjectId);
         }
 
-        // Defer the immediate debug-state read after posting Run/Step/SetNextStatement so we do
-        // not synchronously probe VBE7's modal Call Stack dialog on the OLD stop while the posted
-        // stepping command is still in the message queue (#560).
-        WatchDebugState(immediate: !(ran && isExecutionStep));
+        // Defer the immediate debug-state read after posting Run/Step/SetNextStatement/Reset so we
+        // neither synchronously probe VBE7's modal Call Stack dialog on the OLD stop (#560) nor
+        // wake GhostReaderThread while a posted Reset is still in VBE7's message queue (#638).
+        WatchDebugState(
+            immediate: !(ran && (isExecutionStep || endsBreakSession)),
+            clearClassExpansions: isExecutionStep || endsBreakSession
+        );
 
         // A command can change the native window landscape - the Object Browser above all -
         // and no event the tracker recognises announces it. The menu route always re-derived
@@ -887,6 +1212,175 @@ internal sealed partial class AddInSession
 
         return outcome;
     }
+
+    /// <summary>
+    /// Resets the paused VBA session after the developer confirms the Break-Mode edit dialog,
+    /// flushes all deferred Break-Mode edits into <c>CodeModule</c>, and completes any requested
+    /// non-execution follow-up action (<c>save</c>, <c>compile</c>, <c>native</c>, or <c>closeSave</c>) (#607).
+    /// </summary>
+    private void ApplyBreakEditResetAndFollowUp(string? followUp, string? closeModule, string? closeProject)
+    {
+        if (_inBreak || EffectiveProjectMode() != DesignMode)
+        {
+            var resetOutcome = ExecuteEditorCommand(VbeCommands.Command.Reset);
+
+            if (!resetOutcome.Ran && EffectiveProjectMode() != DesignMode)
+            {
+                if (RefusalWords("reset", VbeCommands.Command.Reset, resetOutcome.Detail) is { } words)
+                {
+                    _editorSurface?.Notify(words);
+                }
+
+                return;
+            }
+        }
+
+        if (EffectiveProjectMode() == DesignMode)
+        {
+            CompleteBreakEditFollowUp(followUp, closeModule, closeProject);
+            return;
+        }
+
+        var surface = _editorSurface;
+
+        if (surface is null)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            var deadline = Environment.TickCount64 + 3000;
+
+            while (!_stopped && Environment.TickCount64 < deadline)
+            {
+                await Task
+                    .Delay(25)
+                    .ConfigureAwait(false);
+
+                var settled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                if (!surface.RunOnHostThread(() =>
+                    {
+                        try
+                        {
+                            if (EffectiveProjectMode() == DesignMode)
+                            {
+                                CompleteBreakEditFollowUp(followUp, closeModule, closeProject);
+                                settled.TrySetResult(true);
+                            }
+
+                            else
+                            {
+                                settled.TrySetResult(false);
+                            }
+                        }
+
+                        catch (Exception ex)
+                        {
+                            Log.Error("break reset: follow-up failed", ex);
+                            settled.TrySetResult(true);
+                        }
+                    }))
+                {
+                    return;
+                }
+
+                if (await settled.Task.ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    private void CompleteBreakEditFollowUp(string? followUp, string? closeModule, string? closeProject)
+    {
+        if (_inBreak)
+        {
+            UpdateDebugState();
+        }
+
+        _editorSurface?.FlushEdits(includeDeferredBreak: true);
+
+        switch (followUp)
+        {
+            case "save":
+                RunCommand("save", null);
+                break;
+
+            case "compile":
+                RunCommand("compile", null);
+                break;
+
+            case "native":
+                EnterNativeVbeMode();
+                break;
+
+            case "closeSave":
+                if (!string.IsNullOrWhiteSpace(closeModule))
+                {
+                    OnModuleCloseRequested(closeModule, closeProject, "save");
+                    PublishModules();
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Opens the Break-Mode edit confirmation dialog on demand when the developer clicks the
+    /// status-bar <c>Paused (Reset needed)</c> indicator (#607).
+    /// </summary>
+    private void ReviewPendingBreakEdit()
+    {
+        if (_editorSurface is not { } surface || (!_inBreak && EffectiveProjectMode() != BreakMode))
+        {
+            return;
+        }
+
+        var (pendingEdits, blockingModule, blockingProject, blockingReason) = ComputeBreakPendingStatus();
+
+        if (!string.Equals(pendingEdits, "reset", StringComparison.Ordinal))
+        {
+            RefreshBreakDebugStatus();
+            return;
+        }
+
+        surface.ConfirmBreakEdit(
+            blockingModule ?? surface.Module ?? "module",
+            blockingProject ?? surface.Project,
+            blockingReason,
+            followUp: null
+        );
+    }
+
+    private static string CommandPhaseName(int command) => command switch
+    {
+        VbeCommands.Command.Run => "run",
+        VbeCommands.Command.Break => "break",
+        VbeCommands.Command.Reset => "reset",
+        VbeCommands.Command.StepInto => "stepInto",
+        VbeCommands.Command.StepOver => "stepOver",
+        VbeCommands.Command.StepOut => "stepOut",
+        VbeCommands.Command.RunToCursor => "runToCursor",
+        VbeCommands.Command.SetNextStatement => "setNextStatement",
+        VbeCommands.Command.ShowNextStatement => "showNextStatement",
+        VbeCommands.Command.ToggleBreakpoint => "toggleBreakpoint",
+        VbeCommands.Command.ClearAllBreakpoints => "clearAllBreakpoints",
+        VbeCommands.Command.Compile => "compile",
+        VbeCommands.Command.Save => "save",
+        VbeCommands.Command.CallStack => "callStack",
+        VbeCommands.Command.References => "references",
+        VbeCommands.Command.ObjectBrowser => "objectBrowser",
+        VbeCommands.Command.DesignMode => "designMode",
+        _ => command.ToString(System.Globalization.CultureInfo.InvariantCulture)
+    };
+
+    /// <summary>Pre-format baseline held briefly across an automatic Break Mode Format-on-Save
+    /// round-trip so Reset-requiring reformatting on existing declarations/headers is skipped
+    /// cleanly instead of blocking Ctrl+S (#607).</summary>
+    private (string Module, string? Project, string Baseline)? _formatBeforeSaveBreakRestore;
 
     /// <summary>The editor's own caret: the active code pane's module, project and selection.</summary>
     private sealed record PaneSelection(
@@ -953,6 +1447,120 @@ internal sealed partial class AddInSession
             Log.Info($"pane: the active code pane would not say where it is ({ex.GetType().Name})");
             return null;
         }
+    }
+
+    /// <summary>
+    /// Waits off the host thread for a posted native Watch modal (<c>Add Watch</c>,
+    /// <c>Edit Watch</c>, or <c>Quick Watch</c>) to appear and then close, after which the
+    /// Break-Mode pane selection is restored, <see cref="GhostReaderThread"/> refreshes Watches
+    /// (in both Design Mode and Break Mode), and focus returns to XLIDE's surface (#636).
+    /// </summary>
+    private void WatchModalWatchDialogOutcome(HashSet<string> standingBefore, WatchPaneRestoreScope? restoreScope)
+    {
+        var surface = _editorSurface;
+
+        if (surface is null)
+        {
+            restoreScope?.Dispose();
+            return;
+        }
+
+        _ = Task.Run(
+            async () =>
+            {
+                var appearDeadline = Environment.TickCount64 + 1500;
+                string? watchDialogWindow = null;
+
+                while (!_stopped && Environment.TickCount64 < appearDeadline)
+                {
+                    await Task
+                        .Delay(35)
+                        .ConfigureAwait(false);
+
+                    try
+                    {
+                        foreach (var dialog in DialogWatch.Dialogs())
+                        {
+                            if (!standingBefore.Contains(dialog.Window))
+                            {
+                                watchDialogWindow = dialog.Window;
+                                break;
+                            }
+                        }
+                    }
+
+                    catch
+                    {
+                        // Best-effort poll while dialog appears.
+                    }
+
+                    if (watchDialogWindow is not null)
+                    {
+                        break;
+                    }
+                }
+
+                if (watchDialogWindow is not null)
+                {
+                    var closeDeadline = Environment.TickCount64 + 600_000;
+
+                    while (!_stopped && Environment.TickCount64 < closeDeadline)
+                    {
+                        await Task
+                            .Delay(45)
+                            .ConfigureAwait(false);
+
+                        var stillOpen = false;
+
+                        try
+                        {
+                            foreach (var dialog in DialogWatch.Dialogs())
+                            {
+                                if (string.Equals(dialog.Window, watchDialogWindow, StringComparison.Ordinal))
+                                {
+                                    stillOpen = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        catch
+                        {
+                            stillOpen = false;
+                        }
+
+                        if (!stillOpen)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (!surface.RunOnHostThread(() =>
+                    {
+                        restoreScope?.Dispose();
+
+                        if (_stopped || _nativeVbeMode)
+                        {
+                            return;
+                        }
+
+                        _ghostReaders?.InvalidateTail();
+
+                        if (!IsResetPending && (_inBreak || EffectiveProjectMode() == DesignMode))
+                        {
+                            _ghostReaders?.SetLocalsEnabled(_inBreak);
+                            _ghostReaders?.Resume();
+                            _ghostReaders?.RequestRead();
+                        }
+
+                        ScheduleReclaimStolenFocus();
+                    }))
+                {
+                    restoreScope?.Dispose();
+                }
+            }
+        );
     }
 
     /// <summary>

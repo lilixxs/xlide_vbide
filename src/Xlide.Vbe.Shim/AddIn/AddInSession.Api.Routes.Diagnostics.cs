@@ -493,11 +493,18 @@ internal sealed partial class AddInSession
                     // renders. The first landing kept mirror fields; the thread made them
                     // unnecessary.
                     var snapshot = _ghostReaders?.Locals;
-                    var rows = snapshot is null ? [] : SurfaceLocals(snapshot);
+
+                    if (snapshot is not null && IsStaleFrameLocalsSnapshot(snapshot))
+                    {
+                        snapshot = null;
+                    }
+
+                    var context = EffectiveLocalsContext(snapshot);
+                    var rows = snapshot is null ? [] : SurfaceLocals(snapshot, context);
 
                     return ApiServer.ApiReply.Json(
                         System.Text.Json.JsonSerializer.Serialize(
-                            new DebugLocalsReply(snapshot?.Context, rows),
+                            new DebugLocalsReply(context, rows),
                             DebugJsonContext.Default.DebugLocalsReply
                         )
                     );
@@ -506,19 +513,17 @@ internal sealed partial class AddInSession
             case "watches":
                 {
                     var reading = _ghostReaders?.Watches;
-                    var rows = reading is null ? [] : new SurfaceWatchRow[reading.Count];
-
-                    for (var i = 0; i < rows.Length; i++)
-                    {
-                        var row = reading![i];
-                        rows[i] = new SurfaceWatchRow(row.Expression, row.Value, row.Type, row.Context);
-                    }
+                    var rows = reading is null ? [] : SurfaceWatches(reading);
+                    var stopped = _inBreak;
+                    var context = stopped
+                        ? EffectiveLocalsContext(_ghostReaders?.Locals, allowWhenSnapshotEmpty: true)
+                        : null;
 
                     // _inBreak is written on the host thread; a bool read is atomic and a poll
                     // tick of staleness is the nature of this api.
                     return ApiServer.ApiReply.Json(
                         System.Text.Json.JsonSerializer.Serialize(
-                            new DebugWatchesReply(_inBreak, rows),
+                            new DebugWatchesReply(stopped, rows, context),
                             DebugJsonContext.Default.DebugWatchesReply
                         )
                     );

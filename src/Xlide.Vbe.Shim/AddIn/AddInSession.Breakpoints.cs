@@ -185,7 +185,8 @@ internal sealed partial class AddInSession
     private readonly Queue<(string Component, string? ProjectId, int Line)> _pendingUserBreakpointToggles = new();
     private bool _deferBreakpointRestoresDuringFlush;
     private bool _breakpointTogglePostedThisTick;
-    private (int Command, bool SkipDesignerApply)? _deferredDebugCommand;
+    private readonly Queue<(int Command, bool SkipDesignerApply)> _deferredDebugCommands = new();
+    private bool _executingDeferredDebugCommand;
     private (string Component, string? ProjectId, int Line, int Column)? _returnAfterDeferredRestore;
 
     /// <summary>
@@ -257,7 +258,10 @@ internal sealed partial class AddInSession
 
             if (!stillShown)
             {
-                continue;
+                if (ShowModule(toggle.Component, DisplayFromProjectId(toggle.ProjectId)) is not null)
+                {
+                    continue;
+                }
             }
 
             if (ApplyUserToggleBreakpointNow(toggle.Component, toggle.Line))
@@ -266,7 +270,7 @@ internal sealed partial class AddInSession
             }
         }
 
-        if (_deferredDebugCommand is not null && _deferredBreakpointRestores.Count > 0)
+        if (_deferredDebugCommands.Count > 0 && _deferredBreakpointRestores.Count > 0)
         {
             if (_returnAfterDeferredRestore is null && _editorSurface?.Module is { } activeModule)
             {
@@ -338,6 +342,7 @@ internal sealed partial class AddInSession
                 _selectionToPutBack = (component, was[0], was[1], was[2], was[3]);
             }
 
+            _hostCaretOnLeaving = null;
             pane.Invoke("SetSelection", line, 1, line, 1);
             var ran = VbeCommands.Execute(_editor, VbeCommands.Command.ToggleBreakpoint).Ran;
 
@@ -404,7 +409,30 @@ internal sealed partial class AddInSession
         // THE EDITS FIRST, so the record below is reconciled with what the editor holds: a line
         // deleted under a dot has taken the editor's breakpoint with it by the time this reads
         // the record, and the lines are numbered as the editor numbers them.
-        _editorSurface?.FlushEdits();
+        // In Break Mode, silently apply Edit-and-Continue edits for this module so breakpoints
+        // land on the exact shifted line; if a structural edit requires Reset, refuse cleanly
+        // without popping a modal while editing (#607).
+        if (
+            (_inBreak || EffectiveProjectMode() == BreakMode) && _editorSurface?.HasUnwritten(
+                module,
+                _editorSurface.Project
+            )
+            == true
+        )
+        {
+            if (!TryCommitDeferredBreakEditsForModule(module, _editorSurface.Project))
+            {
+                _editorSurface.Notify(
+                    "Code changes have not reached VBA. Reset to apply them before running, stepping, compiling or saving."
+                );
+                return BreakpointToggleOutcome.Rejected;
+            }
+        }
+
+        else
+        {
+            _editorSurface?.FlushEdits();
+        }
 
         // Clearing is never validity-gated. A recorded dot must always answer a click,
         // whatever its line has since become: gating the clear on the line still being
@@ -534,6 +562,7 @@ internal sealed partial class AddInSession
                 }
             }
 
+            _hostCaretOnLeaving = null;
             pane.Invoke("SetSelection", line, 1, line, 1);
 
             if (!VbeCommands.Execute(_editor, VbeCommands.Command.ToggleBreakpoint).Ran)

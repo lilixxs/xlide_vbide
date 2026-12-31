@@ -80,7 +80,14 @@ import {
   namesTheSameProject,
 } from "./documents.js";
 import { addZoomActions, installEditorZoom } from "./editorzoom.js";
-import { registerFormatting } from "./format.js";
+import { ensureCodeStyleNamesLoaded, formatVbaCodeStyle } from "./codestyle/index.js";
+import { markNotTyped, registerFormatting, syncModelEolToOutput } from "./format.js";
+import {
+  clearAllModelOccurrenceHighlights,
+  highlightOccurrencesOptions,
+  syncHighlightOccurrences,
+} from "./highlightOccurrences.js";
+import { createWordNavigationController } from "./wordNavigation.js";
 import { localizeHostMessage } from "./hostmessagei18n.js";
 import {
   isPseudolocaleEnabled,
@@ -92,6 +99,8 @@ import {
 } from "./i18n.js";
 import "./i18nCatalog.js";
 import { installMonacoChromeLocalization } from "./monacoChromeI18n.js";
+import { hasOpenModal, onAllModalsClosed } from "./modal.js";
+import { createStartupWelcomeQueue, type StartupWelcomeStep } from "./welcomequeue.js";
 import { Lenses } from "./lenses.js";
 import {
   installMarginMenu,
@@ -100,6 +109,7 @@ import {
 } from "./mainEditorActions.js";
 import {
   SUPPRESSION_DIRECTIVE_CODE,
+  formatRuleLabelForCode,
   getTurnOffableCodes,
   showReferencesAt,
 } from "./mainRefactorings.js";
@@ -194,6 +204,14 @@ function boot(): void {
   withdrawBlockCommentActions();
   installMonacoChromeLocalization();
   defineThemes();
+  const idleWindow = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  };
+  if (typeof idleWindow.requestIdleCallback === "function") {
+    idleWindow.requestIdleCallback(() => void ensureCodeStyleNamesLoaded(), { timeout: 1500 });
+  } else {
+    window.setTimeout(() => void ensureCodeStyleNamesLoaded(), 1500);
+  }
 
   // The formatter reads the developer's choices at each run, so a change in the settings
   // dialog is the very next Format Module's behaviour.
@@ -280,6 +298,10 @@ function boot(): void {
     wordWrap: readLocalCache("xlide.wordWrap") === "on" ? "on" : "off",
     smoothScrolling: false,
     fixedOverflowWidgets: true,
+    // Semantic providers (analyzer engine + snippets) own VBA and Power Query completions; keep
+    // Monaco's plain-text word scraper off so empty slots (comments, invalid dots, or manual
+    // Ctrl+Space on `& _`) never fall back to raw comment/string words (#650).
+    wordBasedSuggestions: "off",
     // Snappier hover popup (Monaco defaults to 300ms).
     hover: {
       delay: 120,
@@ -291,6 +313,7 @@ function boot(): void {
     // The developer's switch (Settings). The lenses' own provider answers nothing when it is off,
     // and this takes the feature's line of space away with them.
     codeLens: currentSettings().codeLens,
+    ...highlightOccurrencesOptions(currentSettings().highlightOccurrences),
     guides: {
       indentation: currentSettings().indentGuideStyle !== "off",
       highlightActiveIndentation: currentSettings().indentGuideStyle !== "off",
@@ -328,6 +351,16 @@ function boot(): void {
   let appliedFontCss = editorFontFamilyCss(currentSettings());
   applyCodeFontCssVars(appliedFontCss);
   applyIndentGuideStyle(currentSettings().indentGuideStyle);
+  const wordNavigation = createWordNavigationController(
+    {
+      CtrlCmd: monaco.KeyMod.CtrlCmd,
+      Shift: monaco.KeyMod.Shift,
+      RightArrow: monaco.KeyCode.RightArrow,
+      LeftArrow: monaco.KeyCode.LeftArrow,
+    },
+    (rules) => monaco.editor.addKeybindingRules(rules),
+  );
+  wordNavigation.apply(currentSettings().wordNavigation);
   applyExplorerBadgeVisibility(currentSettings().explorerHideProblemBadges);
   applyTabBadgeVisibility(currentSettings().editorHideTabProblemBadges);
   applyHiddenPaneBadges(currentSettings().hiddenPaneBadges);
@@ -353,7 +386,10 @@ function boot(): void {
     runTest: (id, file) => activeBridge.testsAction("runOne", id, file),
     debugTest: (id, file) => activeBridge.testsAction("debug", id, file),
     showReferences: (model, position) =>
-      void showReferencesAt(activeBridge, model, position, documents.idOf(model)),
+      void showReferencesAt(activeBridge, model, position, documents.idOf(model), {
+        includeDeclaration: false,
+        excludeReturnAssignments: true,
+      }),
   });
 
   // The blame layer asks the source control brain through the same channel the pane does, and
@@ -410,6 +446,7 @@ function boot(): void {
     appliedFontCss = nextFontCss;
     applyCodeFontCssVars(nextFontCss);
     applyIndentGuideStyle(next.indentGuideStyle);
+    wordNavigation.apply(next.wordNavigation);
     applyExplorerBadgeVisibility(next.explorerHideProblemBadges);
     applyTabBadgeVisibility(next.editorHideTabProblemBadges);
     applyHiddenPaneBadges(next.hiddenPaneBadges);
@@ -419,10 +456,13 @@ function boot(): void {
       highlightActiveIndentation: next.indentGuideStyle !== "off",
     };
 
+    const highlightOptions = highlightOccurrencesOptions(next.highlightOccurrences);
     editorOptions.tabSize = next.formatIndentSize;
     editorOptions.fontFamily = nextFontCss;
     editorOptions.fontSize = editorFontPixels(next);
     editorOptions.guides = guidesOption;
+    editorOptions.occurrencesHighlight = highlightOptions.occurrencesHighlight;
+    editorOptions.selectionHighlight = highlightOptions.selectionHighlight;
     // The minimap the same way (#283): hidden in one group is hidden in every group, and in each
     // one split off afterwards, because they are all built from these options.
     editorOptions.minimap = { ...editorOptions.minimap, enabled: next.minimap };
@@ -433,14 +473,20 @@ function boot(): void {
         fontSize: editorFontPixels(next),
         minimap: { enabled: next.minimap },
         guides: guidesOption,
+        ...highlightOptions,
       });
+      syncHighlightOccurrences(editor, next.highlightOccurrences);
     }
     views.updateHistoryEditorOptions({
       fontFamily: nextFontCss,
       fontSize: editorFontPixels(next),
       minimap: { enabled: next.minimap },
       guides: guidesOption,
+      ...highlightOptions,
     });
+    if (!next.highlightOccurrences) {
+      clearAllModelOccurrenceHighlights(monaco.editor.getModels());
+    }
     if (fontChanged) {
       monaco.editor.remeasureFonts();
     }
@@ -487,7 +533,7 @@ function boot(): void {
     registerHostActions(
       editor,
       activeBridge,
-      pqMenus.editorActionHandlers(modals.openLanguagePicker),
+      pqMenus.editorActionHandlers(modals.openLanguagePicker, modals.openCodeStyle),
     );
     addZoomActions(editor);
     // The setting, flipped from the editor. Posted like the dialog's switch: every group follows
@@ -564,7 +610,18 @@ function boot(): void {
   searchWidget = new SearchWidget(() => workspace.activeEditor(), {
     search: (query, matchCase, wholeWord, regex, codeOnly, scope) =>
       activeBridge.requestSearch(query, matchCase, wholeWord, regex, codeOnly, scope),
-    replaceAll: (query, matchCase, wholeWord, regex, codeOnly, preserveCase, scope, replacement) =>
+    replaceAll: (
+      query,
+      matchCase,
+      wholeWord,
+      regex,
+      codeOnly,
+      preserveCase,
+      scope,
+      replacement,
+      targets,
+      excludeTargets,
+    ) =>
       activeBridge.requestReplaceAll(
         query,
         matchCase,
@@ -574,11 +631,36 @@ function boot(): void {
         preserveCase,
         scope,
         replacement,
+        targets,
+        excludeTargets,
       ),
-    navigate: (module, line, column, selectLine, project) => {
-      activeBridge.navigate(module, line, column, selectLine, project);
+    replaceMatch: (
+      query,
+      matchCase,
+      wholeWord,
+      regex,
+      codeOnly,
+      preserveCase,
+      scope,
+      replacement,
+      target,
+    ) =>
+      activeBridge.requestReplaceMatch(
+        query,
+        matchCase,
+        wholeWord,
+        regex,
+        codeOnly,
+        preserveCase,
+        scope,
+        replacement,
+        target,
+      ),
+    navigate: (module, line, column, selectLine, project, endColumn) => {
+      activeBridge.navigate(module, line, column, selectLine, project, endColumn);
     },
     activeModuleName: () => workspace.activeDocument()?.module ?? "",
+    activeDocument: () => workspace.activeDocument(),
   });
   activeBridge.searchWidget = searchWidget;
 
@@ -813,7 +895,10 @@ function boot(): void {
         const model = editor.getModel();
         const wanted = resolveWanted();
         if (model && wanted && model === wanted && editor.getPosition()?.lineNumber === line) {
-          void editor.getAction("editor.action.quickFix")?.run();
+          if (!editor.hasTextFocus()) {
+            editor.focus();
+          }
+          editor.trigger("xlide", "editor.action.quickFix", null);
           return;
         }
         if (Date.now() < until) {
@@ -825,6 +910,7 @@ function boot(): void {
     turnOffRule: (code) => activeBridge.setRuleSeverity(code, "off"),
     canTurnOffRule: (code) => getTurnOffableCodes()?.has(code) ?? false,
     canSuppressRule: (code) => code !== SUPPRESSION_DIRECTIVE_CODE,
+    formatRuleLabel: (code) => formatRuleLabelForCode(code),
     openAnalysisRules: modals.openAnalysisRules,
     command: modals.runShellCommand,
     commandAvailable: modals.isShellCommandAvailable,
@@ -832,7 +918,20 @@ function boot(): void {
     evaluate: (text) => activeBridge.evaluate(text),
     toggleLocal: (index, expression, depth, context) =>
       activeBridge.hostAction("toggleLocal", [String(index), expression, String(depth), context]),
+    toggleWatch: (index, expression, depth, context, rootOrdinal) =>
+      activeBridge.hostAction("toggleWatch", [
+        String(index),
+        expression,
+        String(depth),
+        context ?? null,
+        rootOrdinal !== undefined ? String(rootOrdinal) : null,
+      ]),
+    editWatch: (index, expression, context) =>
+      activeBridge.hostAction("editWatchRow", [String(index), expression, context]),
+    deleteWatch: (index, expression, context) =>
+      activeBridge.hostAction("deleteWatchRow", [String(index), expression, context]),
     setLocalValue: (expression, value) => activeBridge.setLocalValue(expression, value),
+    reviewBreakEdit: () => activeBridge.reviewBreakEdit(),
     panelChanged: (name, open) => activeBridge.panelChanged(name, open),
     menuRequest: (path) => activeBridge.requestMenu(path),
     menuExecute: (path) => activeBridge.executeMenu(path),
@@ -938,6 +1037,7 @@ function boot(): void {
     views,
     pqRuntime,
     outline,
+    searchWidget,
   });
 
   pqRuntime.wireBridgeAndFocusHandlers();
@@ -945,7 +1045,68 @@ function boot(): void {
 
   activeBridge.onDocumentTextChanged = (module, project) => {
     outline?.handleDocumentTextChanged(module, project);
+    shell?.refreshExplorerOutline(module, project);
     panes?.regionsPane.schedule();
+  };
+
+  let formatBeforeSaveInFlight: Promise<void> | null = null;
+
+  activeBridge.formatBeforeSaveRequested = (moduleName, project) => {
+    // Coalesce rapid double Ctrl+S presses so overlapping format-on-save tasks never race on
+    // pushEditOperations or emit redundant saveOnly commands.
+    if (formatBeforeSaveInFlight) {
+      return;
+    }
+    const run = (async () => {
+      try {
+        await ensureCodeStyleNamesLoaded();
+        // Resolve strictly by requested module/project (never fall back to a different active tab).
+        const model = documents.get(moduleName, project) ?? documents.get(moduleName, null);
+        if (model && !model.isDisposed() && model.getLanguageId() === VBA_LANGUAGE_ID) {
+          const text = model.getValue();
+          const result = formatVbaCodeStyle(text, currentSettings().codeStyle, {
+            forceSpaces: true,
+          });
+          if (result.safetyRefused) {
+            shell?.notify(
+              uiT("ui.vbide.codestyle.safetyRefusedNotice", { reason: result.safetyRefused }),
+            );
+          } else if (result.changed) {
+            const activeEd = workspace.activeEditor();
+            const isActiveModel = activeEd.getModel() === model;
+            const beforeSelections = isActiveModel ? (activeEd.getSelections() ?? []) : [];
+            const outLines = result.output.split(/\r?\n/);
+            const clampedSelections = beforeSelections.map((sel) => {
+              const sLine = Math.min(Math.max(1, sel.selectionStartLineNumber), outLines.length);
+              const eLine = Math.min(Math.max(1, sel.positionLineNumber), outLines.length);
+              const sCol = Math.min(
+                Math.max(1, sel.selectionStartColumn),
+                (outLines[sLine - 1]?.length ?? 0) + 1,
+              );
+              const eCol = Math.min(
+                Math.max(1, sel.positionColumn),
+                (outLines[eLine - 1]?.length ?? 0) + 1,
+              );
+              return new monaco.Selection(sLine, sCol, eLine, eCol);
+            });
+            syncModelEolToOutput(model, result.output);
+            if (model.getValue() !== result.output) {
+              markNotTyped(model);
+              model.pushEditOperations(
+                beforeSelections,
+                [{ range: model.getFullModelRange(), text: result.output }],
+                () => clampedSelections,
+              );
+            }
+          }
+        }
+      } finally {
+        formatBeforeSaveInFlight = null;
+        activeBridge.runCommand({ id: "saveOnly", target: "host" });
+      }
+    })();
+    formatBeforeSaveInFlight = run;
+    void run;
   };
 
   installContextMenuBackstop((message) => shell?.notify(message));
@@ -954,6 +1115,7 @@ function boot(): void {
     workspace,
     getShell: () => shell,
     openSettings: modals.openSettings,
+    openCodeStyle: modals.openCodeStyle,
     openHotkeys: modals.openHotkeys,
     toggleQuickReference: modals.toggleQuickReference,
     openThemes: modals.openThemes,
@@ -975,12 +1137,16 @@ function boot(): void {
   activeBridge.openSettings = () => modals.openSettings();
 
   // The update dialog's one way out: its buttons post to the host through here.
-  installUpdateHandlers({ act: (action) => activeBridge.update(action) });
+  installUpdateHandlers({
+    act: (action) => activeBridge.update(action),
+    openExternal: (url) => activeBridge.openExternal(url),
+  });
 
   const providers = registerVbaLanguageProviders({
     bridge: activeBridge,
     lenses,
     scheduleOutlineRefresh: () => outline?.scheduleRefresh(),
+    refreshExplorerOutline: () => shell?.refreshExplorerOutline(undefined, undefined, true),
   });
 
   wireDevSurface({
@@ -998,6 +1164,8 @@ function boot(): void {
     vimMode,
     providers,
     openLanguagePicker: modals.openLanguagePicker,
+    openCodeStyle: modals.openCodeStyle,
+    openCodeStyleWelcome: modals.openCodeStyleWelcome,
   });
 
   installMonacoKeybindingRules();
@@ -1018,11 +1186,47 @@ function boot(): void {
     settingsArrived = true;
     applyToolPaneFontSize(next);
     activeBridge.applyTheme(next.theme);
-    void loadAndApplyUiLanguage(next.language || "en");
+    const langReady = loadAndApplyUiLanguage(next.language || "en");
     if (!welcomeChecked) {
       welcomeChecked = true;
-      if (!next.languageWelcomeDismissed && !next.suppressLanguageWelcome) {
-        modals.openLanguagePicker(true);
+      if (!next.suppressLanguageWelcome) {
+        const steps: StartupWelcomeStep[] = [];
+        if (!next.languageWelcomeDismissed) {
+          steps.push({
+            id: "language",
+            open: (ctx) => {
+              modals.openLanguagePicker(true, {
+                step: ctx.step,
+                closed: (appliedLanguage) => {
+                  ctx.done({
+                    waitBeforeNext: appliedLanguage
+                      ? loadAndApplyUiLanguage(appliedLanguage)
+                      : null,
+                  });
+                },
+              });
+            },
+          });
+        }
+        if (!next.codeStyleWelcomeDismissed) {
+          steps.push({
+            id: "codeStyle",
+            open: (ctx) => {
+              modals.openCodeStyleWelcome(true, {
+                step: ctx.step,
+                closed: () => ctx.done(),
+              });
+            },
+          });
+        }
+        if (steps.length > 0) {
+          createStartupWelcomeQueue(steps, {
+            waitBeforeFirst: langReady,
+            hasBlockingModal: hasOpenModal,
+            waitForModalsClosed: onAllModalsClosed,
+            onComplete: () => workspace.activeEditor().focus(),
+          }).start();
+        }
       }
     }
   });
@@ -1064,6 +1268,12 @@ function boot(): void {
       : {}),
     ...(navigationEntry ? { htmlMs: Math.round(navigationEntry.responseEnd) } : {}),
   });
+
+  const previousOnEngineReady = activeBridge.onEngineReady;
+  activeBridge.onEngineReady = () => {
+    previousOnEngineReady?.();
+    void codeActions.offRules();
+  };
 
   // After ready, so the reply cannot arrive before the host considers the page up. The bar needs
   // its top-level items before anything is clicked: they carry the Alt accelerators.

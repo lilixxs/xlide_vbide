@@ -25,7 +25,10 @@ internal sealed partial class AddInSession
     private static bool SuppressLanguageWelcome()
     {
 #if DEBUG
-        if (Environment.GetEnvironmentVariable("XLIDE_TEST_SHOW_LANGUAGE_WELCOME") == "1")
+        if (
+            Environment.GetEnvironmentVariable("XLIDE_TEST_SHOW_LANGUAGE_WELCOME") == "1"
+            || Environment.GetEnvironmentVariable("XLIDE_TEST_SHOW_WELCOME") == "1"
+        )
             return false;
 
         if (
@@ -97,11 +100,12 @@ internal sealed partial class AddInSession
     {
         var values = new Dictionary<string, string>();
 
-        // The layout keys, snippets (#256), and profiler timeout (#541). Non-layout keys ride
-        // the same store so ResetUiLayout above leaves them alone.
+        // The layout keys, snippets (#256), profiler timeout (#541), and inline break values.
+        // Non-layout keys ride the same store so ResetUiLayout above leaves them alone.
         foreach (var key in new[]
         {
-            "paneLayout", "sourceControl", "editorGroups", "snippets", "referencesDialog", "profilerTimeout"
+            "paneLayout", "sourceControl", "editorGroups", "snippets", "referencesDialog", "profilerTimeout",
+            "debugInlineValues", "breakpoints"
         })
         {
             try

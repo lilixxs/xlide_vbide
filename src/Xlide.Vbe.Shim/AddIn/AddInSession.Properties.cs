@@ -36,9 +36,16 @@ internal sealed partial class AddInSession
     /// The component the panel is aimed at, in the project it was selected in. Anywhere at all
     /// only when that project no longer holds it, which is what the lookup did before.
     /// </summary>
-    private DispatchObject? FindPropertiesComponent(string component, out string? foundProject)
+    private DispatchObject? FindPropertiesComponent(
+        string component,
+        out string? foundProject,
+        string? targetOverride = null,
+        string? projectOverride = null
+    )
     {
-        var owner = _propertiesTarget is null ? _shownProject : _propertiesProject ?? _shownProject;
+        var effectiveTarget = targetOverride ?? _propertiesTarget;
+        var effectiveProject = projectOverride ?? _propertiesProject;
+        var owner = effectiveTarget is null ? _shownProject : effectiveProject ?? _shownProject;
 
         if (owner is not null)
         {
@@ -48,53 +55,8 @@ internal sealed partial class AddInSession
         return FindComponent(component, null, out foundProject);
     }
 
-    /*
-     * The document-component properties that are safe to read, which are the ones the editor's own
-     * Properties window shows. That window filters to the properties the type library marks
-     * browsable; until the type library is read directly (the IntelliSense track), these lists ARE
-     * that filter. They are not an aesthetic choice: reading a property runs its getter, and some
-     * of the unlisted getters do real work. Reading a workbook's mail properties starts the mail
-     * system's profile wizard on a machine with none, which is how this was learned.
-     */
-
-    private static readonly string[] WorksheetProperties = [
-        "Name", "DisplayPageBreaks", "DisplayRightToLeft", "EnableAutoFilter", "EnableCalculation",
-        "EnableFormatConditionsCalculation", "EnableOutlining", "EnablePivotTable", "EnableSelection", "ScrollArea",
-        "StandardWidth", "Visible"
-    ];
-    private static readonly string[] WorkbookProperties = [
-        "AccuracyVersion", "AutoUpdateFrequency", "AutoUpdateSaveChanges", "ChangeHistoryDuration",
-        "ConflictResolution", "Date1904", "DisplayDrawingObjects", "DisplayInkComments", "EnableAutoRecover",
-        "EncryptionProvider", "EnvelopeVisible", "Final", "ForceFullCalculation", "HighlightChangesOnScreen",
-        "InactiveListBorderVisible", "IsAddin", "KeepChangeHistory", "ListChangesOnNewSheet", "Password",
-        "PrecisionAsDisplayed", "ReadOnlyRecommended", "RemovePersonalInformation", "Saved", "SaveLinkValues",
-        "ShowConflictHistory", "ShowPivotChartActiveFields", "ShowPivotTableFieldList", "TemplateRemoveExtData",
-        "UpdateLinks", "UpdateRemoteReferences"
-    ];
-
     /// <summary>Component types, as the editor numbers them.</summary>
     private const int DocumentComponent = 100;
-
-    /// <summary>
-    /// What a document component is, and which of its properties may be read, told from the names
-    /// its collection carries. Names are safe to enumerate; it is values that run getters. A
-    /// document kind this does not recognise shows only its names, which loses detail and starts
-    /// nothing.
-    /// </summary>
-    private static (string Kind, string[]? Allowed) ClassifyDocument(HashSet<string> names)
-    {
-        if (names.Contains("StandardWidth"))
-        {
-            return ("Worksheet", WorksheetProperties);
-        }
-
-        if (names.Contains("Date1904"))
-        {
-            return ("Workbook", WorkbookProperties);
-        }
-
-        return ("Document", ["Name"]);
-    }
 
     /// <summary>
     /// The control the Properties panel is aimed at, on the form `_propertiesTarget` names -
@@ -146,6 +108,29 @@ internal sealed partial class AddInSession
     }
 
     private bool _deferredPublishProperties;
+    private string? _lastShownPropertiesKey;
+
+    private static string ComponentKindLabel(int componentType) => componentType switch
+    {
+        1 => "Module",
+        2 => "Class Module",
+        3 => "UserForm",
+        11 => "ActiveX Designer",
+        DocumentComponent => "Document",
+        _ => "Component"
+    };
+
+    private void ShowPropertiesSnapshot(
+        EditorSurface surface,
+        string propertiesKey,
+        string component,
+        string kind,
+        SurfacePropertyEntry[] entries
+    )
+    {
+        _lastShownPropertiesKey = propertiesKey;
+        surface.ShowProperties(component, kind, entries);
+    }
 
     private void FlushDeferredProperties()
     {
@@ -167,6 +152,8 @@ internal sealed partial class AddInSession
             return;
         }
 
+        using var activityScope = HostActivity.Enter("publishProperties");
+
         var target = _propertiesTarget ?? surface.Module;
 
         if (target is null)
@@ -181,12 +168,14 @@ internal sealed partial class AddInSession
             return;
         }
 
+        var fallbackKind = "Component";
+        var targetKey = $"{_propertiesProject ?? _shownProject ?? string.Empty}\0{target}";
+
         try
         {
             using var found = FindPropertiesComponent(target, out var foundIn);
-            using var properties = found?.GetObject("Properties");
 
-            if (found is null || properties is null)
+            if (found is null)
             {
                 // The component the panel is aimed at is not there any more. Republishing is what
                 // a removal does; noticing that the target went with it is THIS method's job,
@@ -201,24 +190,57 @@ internal sealed partial class AddInSession
                 return;
             }
 
+            targetKey = $"{foundIn ?? _propertiesProject ?? _shownProject ?? string.Empty}\0{target}";
             var componentType = found.GetInt32("Type");
+            fallbackKind = ComponentKindLabel(componentType);
 
             if (componentType is 3 or 11 && IsDesignerAccessBlocked())
             {
                 _deferredPublishProperties = true;
                 UpdatePolling();
+
+                if (!string.Equals(_lastShownPropertiesKey, targetKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowPropertiesSnapshot(
+                        surface,
+                        targetKey,
+                        target,
+                        fallbackKind,
+                        [new SurfacePropertyEntry("(Name)", target, true, false)]
+                    );
+                }
+
                 return;
             }
 
-            var count = properties.GetInt32("Count");
-
             // What the values MEAN, from the type library of the thing that owns them - and what
             // the library says is not the developer's business, which is how the panel knows to
-            // leave a row out rather than draw it as "[object]".
+            // leave a row out rather than draw it as "[object]". For UserForms, opening the
+            // designer first through TypeSourceOf also materialises unloaded .xlsb form property
+            // collections that otherwise answer Count = 0 or E_FAIL (#632).
             var typed = TypeSourceOf(found, target, foundIn);
 
             try
             {
+                using var properties = found.GetObject("Properties");
+
+                if (properties is null)
+                {
+                    if (!string.Equals(_lastShownPropertiesKey, targetKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ShowPropertiesSnapshot(
+                            surface,
+                            targetKey,
+                            target,
+                            fallbackKind,
+                            [new SurfacePropertyEntry("(Name)", target, true, false)]
+                        );
+                    }
+
+                    return;
+                }
+
+                var count = properties.GetInt32("Count");
                 var described = typed is null ? null : _propertyTypes.Describe(typed);
 
                 // Names first, values second. Enumerating names runs nothing; it is the value reads
@@ -276,23 +298,16 @@ internal sealed partial class AddInSession
 
                     if (componentType == DocumentComponent)
                     {
-                        var (documentKind, list) = ClassifyDocument(
+                        var (documentKind, list) = DocumentPropertyClassifier.Classify(
                             new HashSet<string>(names, StringComparer.OrdinalIgnoreCase)
                         );
                         kind = documentKind;
-                        allowed = list is null ? null : new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
+                        allowed = new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
                     }
 
                     else
                     {
-                        kind = componentType switch
-                        {
-                            1 => "Module",
-                            2 => "Class Module",
-                            3 => "UserForm",
-                            11 => "ActiveX Designer",
-                            _ => "Component"
-                        };
+                        kind = ComponentKindLabel(componentType);
                         allowed = null;
                     }
 
@@ -387,7 +402,7 @@ internal sealed partial class AddInSession
                     // Alphabetical, which puts "(Name)" first: the parenthesis sorts before any letter,
                     // and that is the point of the parenthesis.
                     entries.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
-                    surface.ShowProperties(target, kind, [.. entries]);
+                    ShowPropertiesSnapshot(surface, targetKey, target, kind, [.. entries]);
                     Log.Info($"properties: {target} ({kind}), showing {entries.Count} of {count}");
                 }
 
@@ -418,6 +433,17 @@ internal sealed partial class AddInSession
         catch (Exception ex)
         {
             Log.Error($"properties: {target} could not be read", ex);
+
+            if (!string.Equals(_lastShownPropertiesKey, targetKey, StringComparison.OrdinalIgnoreCase))
+            {
+                ShowPropertiesSnapshot(
+                    surface,
+                    targetKey,
+                    target,
+                    fallbackKind,
+                    [new SurfacePropertyEntry("(Name)", target, true, false)]
+                );
+            }
         }
     }
 
@@ -451,7 +477,17 @@ internal sealed partial class AddInSession
 
             if (componentType != DocumentComponent)
             {
-                return componentType is 3 or 11 && !IsDesignerAccessBlocked() ? component.GetObject("Designer") : null;
+                if (IsDesignerAccessBlocked())
+                {
+                    return null;
+                }
+
+                return componentType switch
+                {
+                    3 => FormDesignService.OpenDesigner(component),
+                    11 => component.GetObject("Designer"),
+                    _ => null
+                };
             }
 
             if (DisplayFromProjectId(projectId) is not { Length: > 0 } display)
@@ -515,7 +551,11 @@ internal sealed partial class AddInSession
     /// been selected, and what it must go back to when the selection stops existing - a panel
     /// that keeps its last picture is a panel describing something that is not there.
     /// </summary>
-    private void ShowNoProperties() => _editorSurface?.ShowProperties(string.Empty, string.Empty, []);
+    private void ShowNoProperties()
+    {
+        _lastShownPropertiesKey = null;
+        _editorSurface?.ShowProperties(string.Empty, string.Empty, []);
+    }
 
     /// <summary>
     /// Drops an aim at a component that is no longer in the project. True when there is a
@@ -550,7 +590,13 @@ internal sealed partial class AddInSession
     /// carries the selection with it; the code-behind's handlers stay put, which is the
     /// native designer's own behaviour.
     /// </summary>
-    private void OnControlPropertyEdit(string formName, string controlName, string name, string value)
+    private void OnControlPropertyEdit(
+        string formName,
+        string controlName,
+        string name,
+        string value,
+        string? projectOverride = null
+    )
     {
         if (IsDesignerAccessBlocked())
         {
@@ -560,7 +606,7 @@ internal sealed partial class AddInSession
 
         try
         {
-            using var component = FindPropertiesComponent(formName, out var foundIn);
+            using var component = FindPropertiesComponent(formName, out var foundIn, formName, projectOverride);
 
             if (component is null)
             {
@@ -876,7 +922,13 @@ internal sealed partial class AddInSession
                     }
 
                     entries.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
-                    surface.ShowProperties(controlName, kind, [.. entries]);
+                    ShowPropertiesSnapshot(
+                        surface,
+                        $"{_propertiesProject ?? _shownProject ?? string.Empty}\0{formName}.{controlName}",
+                        controlName,
+                        kind,
+                        [.. entries]
+                    );
                     Log.Info($"properties: {formName}.{controlName} ({kind}), showing {entries.Count} control row(s)");
                 }
             }
@@ -1051,24 +1103,37 @@ internal sealed partial class AddInSession
     /// holds. A refusal is reported in the editor's own words; a rename is adopted everywhere the
     /// old name was a key.
     /// </summary>
-    private void OnPropertyEdit(string component, string name, string value)
+    private void OnPropertyEdit(
+        string component,
+        string name,
+        string value,
+        string? capturedTarget = null,
+        string? capturedProject = null,
+        string? capturedControl = null
+    )
     {
+        using var activityScope = HostActivity.Enter("propertyEdit", component);
+
+        var activeTarget = capturedTarget ?? _propertiesTarget;
+        var activeProject = capturedProject ?? _propertiesProject;
+        var activeControl = capturedControl ?? _propertiesControl;
+
         // The panel aimed at a CONTROL: the edit goes through the designer service - the
         // same write an api `set` makes - and the open designer tab re-projects, liveness
         // and all. The component echo names the control while one is targeted.
         if (
-            _propertiesControl is { Length: > 0 } editedControl
+            activeControl is { Length: > 0 } editedControl
             && string.Equals(component, editedControl, StringComparison.OrdinalIgnoreCase)
-            && _propertiesTarget is { Length: > 0 } owningForm
+            && activeTarget is { Length: > 0 } owningForm
         )
         {
-            OnControlPropertyEdit(owningForm, editedControl, name, value);
+            OnControlPropertyEdit(owningForm, editedControl, name, value, activeProject);
             return;
         }
 
         try
         {
-            using var found = FindPropertiesComponent(component, out var foundIn);
+            using var found = FindPropertiesComponent(component, out var foundIn, activeTarget, activeProject);
 
             if (found is null)
             {
@@ -1089,6 +1154,13 @@ internal sealed partial class AddInSession
             // collection's. For a document component the collection's Name is the host object's.
             if (string.Equals(name, "(Name)", StringComparison.Ordinal))
             {
+                if (ProjectModeOf(foundIn) != DesignMode)
+                {
+                    _editorSurface?.Notify($"The editor would not rename '{component}', so nothing was renamed.");
+                    PublishProperties();
+                    return;
+                }
+
                 _editorSurface?.FlushEdits();
                 found.SetString("Name", value);
 
@@ -1201,14 +1273,34 @@ internal sealed partial class AddInSession
 
             if (isNameProperty)
             {
+                if (ProjectModeOf(foundIn) != DesignMode)
+                {
+                    _editorSurface?.Notify($"The editor would not rename '{component}', so nothing was renamed.");
+                    PublishProperties();
+                    return;
+                }
+
                 _editorSurface?.FlushEdits();
             }
 
-            if (!WriteProperty(property, stored, out var complaint))
+            using (var decliner = ProjectModeOf(foundIn) == BreakMode ? DialogWatch.DecliningConfirmations() : null)
             {
-                _editorSurface?.Notify($"{name}: {complaint}");
-                PublishProperties();
-                return;
+                if (!WriteProperty(property, stored, out var complaint))
+                {
+                    var propRefusal = decliner?.Declined == true
+                        ? $"{name}: This property cannot be edited here."
+                        : $"{name}: {complaint}";
+                    _editorSurface?.Notify(propRefusal);
+                    PublishProperties();
+                    return;
+                }
+
+                if (decliner?.Declined == true)
+                {
+                    _editorSurface?.Notify($"{name}: This property cannot be edited here.");
+                    PublishProperties();
+                    return;
+                }
             }
 
             Log.Info($"properties: {component}.{name} = '{value}'" + (stored == value ? string.Empty : $" ({stored})"));
@@ -1259,7 +1351,13 @@ internal sealed partial class AddInSession
     /// window, so it cannot end up behind what the developer is looking at, and closing it
     /// without choosing writes nothing at all.
     /// </summary>
-    private void OnPicturePick(string component, string property)
+    private void OnPicturePick(
+        string component,
+        string property,
+        string? capturedTarget = null,
+        string? capturedProject = null,
+        string? capturedControl = null
+    )
     {
         if (_editorSurface is not { } surface)
         {
@@ -1306,7 +1404,7 @@ internal sealed partial class AddInSession
                 // Where they were last, so the next picture is chosen from the same folder rather
                 // than from wherever the dialog would open on its own.
                 _lastPictureFolder = Path.GetDirectoryName(chosen);
-                OnPropertyEdit(component, property, chosen);
+                OnPropertyEdit(component, property, chosen, capturedTarget, capturedProject, capturedControl);
             }
         );
     }

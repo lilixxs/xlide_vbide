@@ -176,7 +176,15 @@ internal sealed partial class AddInSession
     {
         var stale = new List<string>();
 
-        if (_designerTabs.Count == 0 || _stopped || IsDesignerAccessBlocked(ignoreRecentLaunch: now))
+        if (
+            _designerTabs.Count == 0
+            || _stopped
+            || !DesignerRunGuard.ShouldRunOutsideEditCheck(
+                _nativeVbeMode,
+                forceNow: now,
+                IsDesignerAccessBlocked(ignoreRecentLaunch: now)
+            )
+        )
         {
             return stale;
         }
@@ -424,7 +432,11 @@ internal sealed partial class AddInSession
                         }
                     }
 
-                    var source = ProjectReader.ReadSource(component) ?? string.Empty;
+                    var display = projectDisplay ?? DisplayFromProjectId(projectId);
+                    var nativeSource = ProjectReader.ReadSource(component) ?? string.Empty;
+                    var source = surface.TryGetPendingDocText(moduleName, display, out var pendingStubSource)
+                        ? pendingStubSource
+                        : nativeSource;
                     var header = $"Private Sub {owner}_{defaultEvent}(";
                     var lines = source
                         .Replace("\r\n", "\n")
@@ -444,6 +456,28 @@ internal sealed partial class AddInSession
                     var bare = source.TrimEnd('\r', '\n');
                     var stub = $"Private Sub {owner}_{defaultEvent}()\r\n\r\nEnd Sub";
                     var text = bare.Length == 0 ? $"{stub}\r\n" : $"{bare}\r\n\r\n{stub}\r\n";
+
+                    if (ProjectModeOf(projectId) == BreakMode)
+                    {
+                        ShowModuleInSurface(moduleName, projectId);
+
+                        if (surface.ApplyDeferredHostEdit(moduleName, display, text))
+                        {
+                            _analysis?.Reanalyse();
+                            Log.Info(
+                                $"designer: staged break-deferred event stub {owner}_{defaultEvent} on {moduleName}"
+                            );
+                            surface.SetCaret(
+                                text
+                                    .Replace("\r\n", "\n")
+                                    .TrimEnd('\n')
+                                    .Split('\n').Length
+                                    - 1,
+                                1
+                            );
+                            return;
+                        }
+                    }
 
                     if (WriteModule(moduleName, text, projectId, hostRewrite: true) is { } refused)
                     {
@@ -540,12 +574,19 @@ internal sealed partial class AddInSession
         surface.FlushEdits();
         var projectId = ProjectIdFromDisplay(projectDisplay) ?? _shownProject;
 
-        // Looked up in the module's text as the host holds it now, not the engine's seeded copy,
-        // which lags a change made outside the page until the next pass.
+        // Looked up in the module's effective text (including any deferred Break Mode edits), not
+        // the engine's seeded copy, which lags a change made outside the page until the next pass.
         string? source;
+        var eventDisplay = projectDisplay ?? DisplayFromProjectId(projectId);
 
-        using (var component = FindComponent(moduleName, projectId, out _))
+        if (surface.TryGetPendingDocText(moduleName, eventDisplay, out var pendingEventSource))
         {
+            source = pendingEventSource;
+        }
+
+        else
+        {
+            using var component = FindComponent(moduleName, projectId, out _);
             source = component is null ? null : ProjectReader.ReadSource(component);
         }
 
@@ -621,7 +662,11 @@ internal sealed partial class AddInSession
                 return;
             }
 
-            var source = ProjectReader.ReadSource(component) ?? string.Empty;
+            var display = DisplayFromProjectId(projectId);
+            var nativeSource = ProjectReader.ReadSource(component) ?? string.Empty;
+            var source = surface.TryGetPendingDocText(moduleName, display, out var pendingHandlerSource)
+                ? pendingHandlerSource
+                : nativeSource;
             var handler = $"{objectName}_{found.Name}";
 
             // Standing already, in any spelling of its declaration: the pick goes there.
@@ -636,6 +681,19 @@ internal sealed partial class AddInSession
             }
 
             var (text, header) = EventHandlers.Place(source, objectName, found.Name, found.Params, handlers);
+
+            if (ProjectModeOf(projectId) == BreakMode)
+            {
+                ShowModuleInSurface(moduleName, projectId);
+
+                if (surface.ApplyDeferredHostEdit(moduleName, display, text))
+                {
+                    _analysis?.Reanalyse();
+                    Log.Info($"eventHandler: staged break-deferred {handler} in {moduleName} at line {header}");
+                    surface.SetCaret(header + 1, 1);
+                    return;
+                }
+            }
 
             if (WriteModule(moduleName, text, projectId, hostRewrite: true) is { } refused)
             {
@@ -679,6 +737,7 @@ internal sealed partial class AddInSession
             var key = DesignerFingerprintKey(projectId, moduleName);
             _designerFingerprints.Remove(key);
             _deferredDesignerMarkup.Remove(key);
+            _designerMarkupPublished.Remove(key);
             Log.Info($"designer tab: closed {moduleName}");
             PublishModules();
         }
@@ -807,6 +866,7 @@ internal sealed partial class AddInSession
     private readonly Dictionary<string, (string Module, string? ProjectDisplay)> _deferredDesignerMarkup = new(
         StringComparer.OrdinalIgnoreCase
     );
+    private readonly HashSet<string> _designerMarkupPublished = new(StringComparer.OrdinalIgnoreCase);
 
     private void FlushDeferredDesignerMarkup()
     {
@@ -840,9 +900,25 @@ internal sealed partial class AddInSession
 
                 if (IsDesignerAccessBlocked())
                 {
+                    var firstDefer = !_deferredDesignerMarkup.ContainsKey(deferredKey);
                     _deferredDesignerMarkup[deferredKey] = (moduleName, projectDisplay);
                     UpdatePolling();
-                    Log.Verbose($"form markup: deferred {moduleName} while a project or UserForm is running");
+
+                    if (firstDefer)
+                    {
+                        Log.Info($"form markup: deferred {moduleName} while a project or UserForm is running");
+                    }
+
+                    if (!_designerMarkupPublished.Contains(deferredKey))
+                    {
+                        surface.PublishFormMarkup(
+                            moduleName,
+                            projectDisplay,
+                            null,
+                            "Cannot read form design while the project or a UserForm is running."
+                        );
+                    }
+
                     return;
                 }
 
@@ -930,6 +1006,10 @@ internal sealed partial class AddInSession
                         $"form markup: publishing {moduleName}, {(markup?.Length ?? 0)} char(s), "
                             + $"{spec?.Controls.Count ?? 0} control(s){(reason is null ? "" : $" ({reason})")}"
                     );
+                    var resolvedProjectId = owner ?? projectId ?? string.Empty;
+                    _designerMarkupPublished.Add(DesignerFingerprintKey(resolvedProjectId, moduleName));
+                    _designerMarkupPublished.Add(deferredKey);
+
                     surface.PublishFormMarkup(
                         moduleName,
                         DisplayFromProjectId(owner ?? projectId),
@@ -940,8 +1020,6 @@ internal sealed partial class AddInSession
 
                     if (shape is not null)
                     {
-                        var resolvedProjectId = owner ?? projectId ?? string.Empty;
-
                         foreach (var tab in _designerTabs)
                         {
                             if (

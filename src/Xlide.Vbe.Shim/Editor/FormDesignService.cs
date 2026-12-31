@@ -388,7 +388,7 @@ internal static partial class FormDesignService
             }
         }
 
-        if (IsDesignerAccessBlocked(component))
+        if (NativeVbeActive || IsDesignerAccessBlocked(component))
         {
             return null;
         }
@@ -415,7 +415,7 @@ internal static partial class FormDesignService
         try
         {
             touchedDesigner = true;
-            designer = component.GetObject("Designer");
+            designer = OpenDesigner(component);
 
             if (designer is null)
             {
@@ -519,6 +519,13 @@ internal static partial class FormDesignService
     internal static string? StandingForRun { get; set; }
 
     /// <summary>
+    /// True while the developer has temporarily switched to the native VBE (#591). Prevents
+    /// background designer reads and <see cref="KeepDesignerDown"/> from closing the developer's
+    /// native UserForm designer window or hiding the native Toolbox.
+    /// </summary>
+    internal static bool NativeVbeActive { get; set; }
+
+    /// <summary>
     /// <see cref="Environment.TickCount64"/> timestamp of the most recent Run/Step launch so
     /// background designer reads/walks honor the post-launch grace window (#563, #565).
     /// </summary>
@@ -571,11 +578,20 @@ internal static partial class FormDesignService
 
                 for (var i = 1; i <= count; i++)
                 {
-                    using var other = projects.GetItem(i);
-
-                    if (other is not null && other.GetInt32("Mode") != 2)
+                    try
                     {
-                        return true;
+                        using var other = projects.GetItem(i);
+
+                        if (other is not null && other.GetInt32("Mode") != 2)
+                        {
+                            return true;
+                        }
+                    }
+
+                    catch (COMException ex) when (!Core.Editor.DesignerRunGuard.IsComBusyHResult(ex.HResult))
+                    {
+                        // Ignore non-busy Mode errors on an unrelated add-in/extender project once
+                        // the target component's own project verified Mode == 2 (#632).
                     }
                 }
             }
@@ -636,22 +652,49 @@ internal static partial class FormDesignService
 
             if (vbe is not null && ownerProject is not null)
             {
-                vbe.SetObject("ActiveVBProject", ownerProject);
+                using var previousActiveProject = vbe.GetObject("ActiveVBProject");
+                var switchedActive = previousActiveProject is null
+                    || Engine.ProjectReader.ComIdentityOf(previousActiveProject)
+                        != Engine.ProjectReader.ComIdentityOf(ownerProject);
 
-                using var retriedWindow = component.CallObject("DesignerWindow");
-
-                if (retriedWindow is not null)
+                if (switchedActive)
                 {
-                    if (!retriedWindow.GetBool("Visible"))
-                    {
-                        retriedWindow.SetBool("Visible", true);
-                    }
+                    vbe.SetObject("ActiveVBProject", ownerProject);
+                }
 
-                    designer = component.GetObject("Designer");
-                    Log.Verbose(
-                        $"designer: OpenDesigner({name}) activated owning project to reopen designer -> {(designer is not null ? "ok" : "null")}"
-                    );
-                    return designer;
+                try
+                {
+                    using var retriedWindow = component.CallObject("DesignerWindow");
+
+                    if (retriedWindow is not null)
+                    {
+                        if (!retriedWindow.GetBool("Visible"))
+                        {
+                            retriedWindow.SetBool("Visible", true);
+                        }
+
+                        designer = component.GetObject("Designer");
+                        Log.Verbose(
+                            $"designer: OpenDesigner({name}) activated owning project to reopen designer -> {(designer is not null ? "ok" : "null")}"
+                        );
+                        return designer;
+                    }
+                }
+
+                finally
+                {
+                    if (switchedActive && previousActiveProject is not null)
+                    {
+                        try
+                        {
+                            vbe.SetObject("ActiveVBProject", previousActiveProject);
+                        }
+
+                        catch (Exception)
+                        {
+                            // Best-effort restore of the previous active project.
+                        }
+                    }
                 }
             }
 
@@ -668,19 +711,27 @@ internal static partial class FormDesignService
     internal static void KeepDesignerDown(DispatchObject component, bool force = false)
     {
         var putting = TryText(component, "Name") ?? "?";
+        var standingForTarget = StandingForRun is { Length: > 0 } standing
+            && string.Equals(putting, standing, StringComparison.OrdinalIgnoreCase);
+        var blocked = IsDesignerAccessBlocked(component, ignoreRecentLaunch: true);
 
-        if (
-            StandingForRun is { Length: > 0 } standing
-            && string.Equals(putting, standing, StringComparison.OrdinalIgnoreCase)
-        )
+        if (!Core.Editor.DesignerRunGuard.ShouldKeepDesignerDown(NativeVbeActive, standingForTarget, blocked))
         {
-            Log.Verbose($"designer: {putting} stays up, a run is aimed at it");
-            return;
-        }
+            if (NativeVbeActive)
+            {
+                Log.Verbose($"designer: skipping KeepDesignerDown for {putting} in native VBE mode");
+            }
 
-        if (IsDesignerAccessBlocked(component, ignoreRecentLaunch: true))
-        {
-            Log.Verbose($"designer: skipping KeepDesignerDown for {putting} while a project or form is running");
+            else if (standingForTarget)
+            {
+                Log.Verbose($"designer: {putting} stays up, a run is aimed at it");
+            }
+
+            else
+            {
+                Log.Verbose($"designer: skipping KeepDesignerDown for {putting} while a project or form is running");
+            }
+
             return;
         }
 

@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { importTsModule } from "./_bundle.mjs";
 
-const { lineAtCaret, prepareLineExecution, insertBufferResult, insertPlainNewline } =
-  await importTsModule("src/immediatebuffer.ts");
+const {
+  appendBufferCommand,
+  lineAtCaret,
+  prepareLineExecution,
+  insertBufferResult,
+  insertPlainNewline,
+} = await importTsModule("src/immediatebuffer.ts");
 
 // 1. lineAtCaret extracts the exact line from middle of multi-line buffer
 const multi = "? 1 + 1\n2\n? 3 * 4";
@@ -31,4 +36,98 @@ assert.equal(appended.nextValue, "? 1 + 1\n2\nhello\n");
 const nl = insertPlainNewline("Debug.Print 1", 5, 5);
 assert.deepEqual(nl, { nextValue: "Debug\n.Print 1", nextCaret: 6 });
 
-console.log("immediate-buffer: 5/5 passed");
+// 6. shouldPreserveControlFocus keeps focus in Immediate, Find, and panel inputs on passive step follow
+const { shouldPreserveControlFocus } = await importTsModule("src/bridge/focusGuard.ts");
+const mainEditorDom = {
+  nodes: new Set(),
+  contains(node) {
+    return this.nodes.has(node);
+  },
+};
+const mainEditorInput = { tagName: "DIV", isContentEditable: true, closest: () => null };
+mainEditorDom.nodes.add(mainEditorInput);
+const findInput = { tagName: "TEXTAREA", closest: (s) => (s.includes(".find-widget") ? {} : null) };
+mainEditorDom.nodes.add(findInput);
+const immediateInput = {
+  tagName: "DIV",
+  isContentEditable: true,
+  closest: (s) => (s.includes("#immediate-input") ? {} : null),
+};
+const panelFilter = { tagName: "INPUT", closest: () => null };
+const panelSelect = { tagName: "SELECT", closest: () => null };
+const searchRowBtn = {
+  tagName: "BUTTON",
+  closest: (s) => (s.includes("#search-widget") ? {} : null),
+};
+const modalActionBtn = {
+  tagName: "BUTTON",
+  closest: (s) => (s.includes('[role="dialog"]') ? {} : null),
+};
+const alertBtn = {
+  tagName: "BUTTON",
+  closest: (s) => (s.includes('[role="alertdialog"]') ? {} : null),
+};
+const toolbarBtn = { tagName: "BUTTON", closest: () => null };
+
+assert.equal(
+  shouldPreserveControlFocus(immediateInput, mainEditorDom),
+  true,
+  "preserves Immediate input",
+);
+assert.equal(
+  shouldPreserveControlFocus(findInput, mainEditorDom),
+  true,
+  "preserves Monaco Find widget",
+);
+assert.equal(
+  shouldPreserveControlFocus(panelFilter, mainEditorDom),
+  true,
+  "preserves external panel input",
+);
+assert.equal(
+  shouldPreserveControlFocus(panelSelect, mainEditorDom),
+  true,
+  "preserves external panel select dropdown",
+);
+assert.equal(
+  shouldPreserveControlFocus(searchRowBtn, mainEditorDom),
+  true,
+  "preserves XLIDE #search-widget buttons and result rows",
+);
+assert.equal(
+  shouldPreserveControlFocus(modalActionBtn, mainEditorDom),
+  true,
+  "preserves open modal dialog controls",
+);
+assert.equal(
+  shouldPreserveControlFocus(alertBtn, mainEditorDom),
+  true,
+  "preserves open alertdialog controls",
+);
+assert.equal(
+  shouldPreserveControlFocus(mainEditorInput, mainEditorDom),
+  false,
+  "does not block main code editor focus",
+);
+assert.equal(
+  shouldPreserveControlFocus(toolbarBtn, mainEditorDom),
+  false,
+  "returns focus to editor after toolbar click",
+);
+assert.equal(shouldPreserveControlFocus(null, mainEditorDom), false, "handles null activeElement");
+
+// 7. appendBufferCommand seeds Evaluate in Immediate cleanly in Free-Edit mode (#636)
+assert.deepEqual(appendBufferCommand("", "? myarray(0, 0)"), {
+  nextValue: "? myarray(0, 0)",
+  nextCaret: 15,
+});
+assert.deepEqual(appendBufferCommand("? 1 + 1\n2", "? box.Count"), {
+  nextValue: "? 1 + 1\n2\n? box.Count",
+  nextCaret: 21,
+});
+assert.deepEqual(appendBufferCommand("? 1 + 1\n2\n", "  ? x\r\n+ 1  "), {
+  nextValue: "? 1 + 1\n2\n? x + 1",
+  nextCaret: 17,
+});
+
+console.log("immediate-buffer: 7/7 passed");

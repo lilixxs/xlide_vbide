@@ -18,23 +18,35 @@ import {
   detectSmartBlockOpener,
   isSmartBlockClosedAhead,
   procedureHeaderParensEdit,
-  resolveLoopIteratorSyncEdit,
   smartBlockInsertion,
   withMemberContinuationText,
 } from "xlide-spec/vbaSmartEnter";
 import { lexerStrippedLine, lexerStrippedLines } from "xlide-spec/analyzer/lexer/strippedLines";
 import { smartTabShouldIndentLine } from "xlide-spec/vbaSmartTab";
 import type { EditorBridge, HostTextEdit } from "./bridge.js";
+import { autoStyleCommittedLine } from "./codestyle/engine.js";
+import { isLineContinuationCursor } from "./completiongate.js";
+import { markNotTyped } from "./format.js";
+import {
+  editTouchesSelectCaseKeyword,
+  isCaseIdentifierContinuation,
+  resolveSelectCaseLineIndent,
+  shouldIndentCaseArms,
+} from "./selectcaseindent.js";
 import { currentSettings } from "./settings.js";
-import { alignAsBlockAtLine } from "./alignas.js";
 import {
   applyNextVariableOption,
   buildOnErrorGoto0Insertion,
   indentComfyPaddingLines,
+  isForLoopOpenerLine,
   isOnErrorGoto0Ahead,
   isOnErrorResumeNextLine,
+  resolveForLoopIteratorSyncEdit,
 } from "./smartenteroptions.js";
 import { VBA_LANGUAGE_ID } from "./vba.js";
+
+/** Maximum line span of a paste recased in a single batch pass. */
+const MAX_PASTE_RECASE_LINES = 128;
 
 /** How long a touched line rests before its recase pass, the extension's own figure. */
 const CANONICAL_LINE_IDLE_DELAY_MS = 200;
@@ -70,9 +82,6 @@ function indentUnitOf(): string {
 
 /** The change a plain Enter makes: a newline plus whatever indent the editor added. */
 const PLAIN_ENTER = /^\r?\n[ \t]*$/;
-
-/** Lines that could be half of a For/Next pair, checked before scanning the document at all. */
-const LOOP_LINE = /^[ \t]*(?:For|Next)\b/i;
 
 /** Distinguishes each editor's key rules from every other editor's. See the scope key below. */
 let nextEditorScope = 1;
@@ -162,14 +171,16 @@ function closerKind(line: string): string | null {
   if (text === "endif") {
     return "end if";
   }
-  if (/^#\s*end\s*if\b/.test(text)) {
+  if (/^#\s*end\s*if(?![\p{L}\p{M}\p{N}_])/u.test(text)) {
     return "#end if";
   }
-  const end = /^end (if|select|with|sub|function|property|type|enum)\b/.exec(text);
+  const end = /^end (if|select|with|sub|function|property|type|enum)(?![\p{L}\p{M}\p{N}_])/u.exec(
+    text,
+  );
   if (end) {
     return `end ${end[1]}`;
   }
-  const word = /^(wend|loop|next)\b/.exec(text);
+  const word = /^(wend|loop|next)(?![\p{L}\p{M}\p{N}_])/u.exec(text);
   return word ? word[1]! : null;
 }
 
@@ -199,8 +210,8 @@ function closersOutnumberOpeners(
 
   if (!PROCEDURE_CLOSERS.has(kind)) {
     const header =
-      /^\s*(?:(?:public|private|friend|static)\s+)*(?:sub|function|property\s+(?:get|let|set))\b/i;
-    const footer = /^\s*end\s+(?:sub|function|property)\b/i;
+      /^\s*(?:(?:public|private|friend|static)\s+)*(?:sub|function|property\s+(?:get|let|set))(?![\p{L}\p{M}\p{N}_])/iu;
+    const footer = /^\s*end\s+(?:sub|function|property)(?![\p{L}\p{M}\p{N}_])/iu;
     for (let at = typedLine - 1; at >= 0; at--) {
       if (header.test(lines[at] ?? "")) {
         from = at;
@@ -270,14 +281,37 @@ class TypingAutomation {
   /** One pending recase timer per touched line, collapsed as keystrokes land on it. */
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 
+  /** Model version at which completeHeader recasing already settled for a touched line (#638). */
+  private readonly settledHeaderVersion = new Map<string, number>();
+
   /** Where the caret last rested, so the line it leaves can be recased behind it. */
   private candidate: { model: monaco.editor.ITextModel; position: monaco.Position } | null = null;
+
+  /**
+   * Tracks an automatic `Case` indent adjustment on the current line so that if the very next
+   * keystroke turns `case` into an identifier (for example `caseCount`), the body indent is
+   * restored seamlessly in both `indent.case = true` and `false` modes (#652).
+   */
+  private lastAutoCaseAdjust: {
+    model: monaco.editor.ITextModel;
+    line: number;
+    fromIndent: string;
+    toIndent: string;
+  } | null = null;
+
+  /** Leading whitespace seen on the current line before `case` was completed (#652). */
+  private prevLineIndent: {
+    model: monaco.editor.ITextModel;
+    line: number;
+    indent: string;
+  } | null = null;
 
   constructor(
     private readonly editor: monaco.editor.IStandaloneCodeEditor,
     private readonly bridge: EditorBridge,
   ) {
     editor.onDidChangeModelContent((event) => this.onContentChanged(event));
+    editor.onDidPaste((event) => this.onDidPaste(event));
     editor.onDidChangeCursorPosition((event) => this.onCursorChanged(event));
     editor.onDidBlurEditorText(() => this.flushCandidateLine());
     editor.onDidChangeModel(() => this.reset());
@@ -342,6 +376,8 @@ class TypingAutomation {
       // The host rewrote text under us, or Monaco is replaying undo/redo/flush: do not fire
       // Smart Enter, recase, or loop-sync on top of it (which would corrupt undone text and
       // destroy the redo stack), and forget stale line touches.
+      this.lastAutoCaseAdjust = null;
+      this.prevLineIndent = null;
       this.forgetModel(model);
       return;
     }
@@ -351,6 +387,39 @@ class TypingAutomation {
     }
 
     this.trackForRecase(model, event.changes);
+
+    // Dismiss an already-open suggest widget (for example an enum or value list opened by a
+    // preceding space/comma/equals trigger whose items contain `_`, such as `Status_Open`) when
+    // typing, pasting, replacing a selection, or multi-cursor inserting a standalone
+    // line-continuation `_`, so pressing Enter continues the line cleanly (#650).
+    const typedUnderscoreContinuation = event.changes.some((c) => {
+      if (!c.text.endsWith("_") || /[\r\n]/.test(c.text)) {
+        return false;
+      }
+      const lineNumber = c.range.startLineNumber;
+      if (lineNumber < 1 || lineNumber > model.getLineCount()) {
+        return false;
+      }
+      const col = c.range.startColumn + c.text.length;
+      const linePrefix = model.getLineContent(lineNumber).slice(0, col - 1);
+      return isLineContinuationCursor(linePrefix);
+    });
+    if (typedUnderscoreContinuation) {
+      this.editor.trigger("xlide", "hideSuggestWidget", null);
+      queueMicrotask(() => {
+        if (this.editor.getModel() !== model || model.isDisposed()) {
+          return;
+        }
+        const pos = this.editor.getPosition();
+        if (!pos) {
+          return;
+        }
+        const currentPrefix = model.getLineContent(pos.lineNumber).slice(0, pos.column - 1);
+        if (isLineContinuationCursor(currentPrefix)) {
+          this.editor.trigger("xlide", "hideSuggestWidget", null);
+        }
+      });
+    }
 
     if (event.changes.length !== 1) {
       return;
@@ -371,7 +440,25 @@ class TypingAutomation {
 
     if (!/[\r\n]/.test(change.text)) {
       const version = model.getVersionId();
+      const lineNumber = change.range.startLineNumber;
+      const shouldAlign = this.shouldScheduleSelectCaseAlign(model, lineNumber, change);
+      if (shouldAlign) {
+        queueMicrotask(() => this.alignSelectCaseClause(model, lineNumber, change));
+      } else if (lineNumber >= 1 && lineNumber <= model.getLineCount()) {
+        const lineText = model.getLineContent(lineNumber);
+        const trimmed = lineText.trimStart();
+        if (!/^case(?![\p{L}\p{M}\p{N}_])/iu.test(trimmed)) {
+          this.prevLineIndent = {
+            model,
+            line: lineNumber,
+            indent: /^[ \t]*/.exec(lineText)?.[0] ?? "",
+          };
+        }
+      }
       queueMicrotask(() => this.maybeLoopSync(model, change, version));
+    } else {
+      this.lastAutoCaseAdjust = null;
+      this.prevLineIndent = null;
     }
   }
 
@@ -388,8 +475,10 @@ class TypingAutomation {
 
     for (const change of changes) {
       const line = Math.min(change.range.startLineNumber, model.getLineCount());
+      const key = this.lineKey(model, line);
       touchedNow.add(line);
-      this.touched.add(this.lineKey(model, line));
+      this.touched.add(key);
+      this.settledHeaderVersion.delete(key);
 
       if (change.rangeLength === 0 && PLAIN_ENTER.test(change.text)) {
         immediate.add(line);
@@ -429,6 +518,66 @@ class TypingAutomation {
     );
   }
 
+  /**
+   * Canonical-cases every line of a bounded multi-line paste in one engine request (#607) so
+   * lines 2..N of a pasted block receive the same keyword and declaration casing as line 1.
+   */
+  private onDidPaste(event: monaco.editor.IPasteEvent): void {
+    const model = this.editor.getModel();
+    if (
+      !model ||
+      model.getLanguageId() !== VBA_LANGUAGE_ID ||
+      this.applying ||
+      this.bridge.isApplyingHostEdit
+    ) {
+      return;
+    }
+
+    const startLine = Math.max(1, Math.min(event.range.startLineNumber, model.getLineCount()));
+    const endLine = Math.max(startLine, Math.min(event.range.endLineNumber, model.getLineCount()));
+    const span = endLine - startLine + 1;
+    if (span <= 1 || span > MAX_PASTE_RECASE_LINES) {
+      return;
+    }
+
+    for (let ln = startLine; ln <= endLine; ln++) {
+      const key = this.lineKey(model, ln);
+      this.touched.add(key);
+      this.settledHeaderVersion.delete(key);
+      this.cancelRecase(model, ln);
+    }
+
+    void this.recaseRange(model, startLine, endLine);
+  }
+
+  private async recaseRange(
+    model: monaco.editor.ITextModel,
+    startLine: number,
+    endLine: number,
+  ): Promise<void> {
+    await settled();
+    if (
+      this.editor.getModel() !== model ||
+      model !== this.bridge.hostActiveModel() ||
+      startLine < 1 ||
+      endLine > model.getLineCount() ||
+      startLine > endLine
+    ) {
+      return;
+    }
+
+    const start = model.getOffsetAt({ lineNumber: startLine, column: 1 });
+    const end = model.getOffsetAt({ lineNumber: endLine, column: model.getLineMaxColumn(endLine) });
+    const version = model.getVersionId();
+
+    const edits = await this.bridge.requestCanonicalCase(start, end, model.getValueLength(), {});
+    if (edits.length === 0) {
+      return;
+    }
+
+    this.applyIfCurrent(model, version, edits, "typing: paste recase");
+  }
+
   /** Asks for a whole line's case corrections; leaving a line also completes a bare header. */
   private async recaseLine(
     model: monaco.editor.ITextModel,
@@ -436,16 +585,23 @@ class TypingAutomation {
     completeHeader: boolean,
   ): Promise<void> {
     this.cancelRecase(model, line);
+    const key = this.lineKey(model, line);
+    if (completeHeader && this.settledHeaderVersion.get(key) === model.getVersionId()) {
+      return;
+    }
     // The host must already hold the edit these offsets belong to; see settled().
     await settled();
     if (
       this.editor.getModel() !== model ||
       model !== this.bridge.hostActiveModel() ||
-      !this.touched.has(this.lineKey(model, line))
+      !this.touched.has(key)
     ) {
       return;
     }
     if (line < 1 || line > model.getLineCount()) {
+      return;
+    }
+    if (completeHeader && this.settledHeaderVersion.get(key) === model.getVersionId()) {
       return;
     }
 
@@ -460,6 +616,9 @@ class TypingAutomation {
       completeHeader ? { completeHeader: true } : {},
     );
     if (edits.length === 0) {
+      if (completeHeader && this.editor.getModel() === model && model.getVersionId() === version) {
+        this.settledHeaderVersion.set(key, version);
+      }
       return;
     }
 
@@ -469,6 +628,8 @@ class TypingAutomation {
       if (this.editor.getModel() === model && line <= model.getLineCount()) {
         this.scheduleRecase(model, line, CANONICAL_LINE_IDLE_DELAY_MS);
       }
+    } else if (completeHeader && this.editor.getModel() === model) {
+      this.settledHeaderVersion.set(key, model.getVersionId());
     }
   }
 
@@ -528,45 +689,51 @@ class TypingAutomation {
       return;
     }
 
-    const openerLine = model.getLineContent(openerLineNumber);
-    const headerEdit = procedureHeaderParensEdit(openerLine);
-    const normalized = headerEdit
-      ? `${openerLine.slice(0, headerEdit.startCol)}${headerEdit.newText}${openerLine.slice(headerEdit.endCol)}`
-      : openerLine;
+    const settings = currentSettings();
+    let activeOpenerLineNumber = openerLineNumber;
+    let activeBodyLineNumber = bodyLineNumber;
 
-    const strippedOpener = lexerStrippedLine(normalized);
-    const rawOpener = detectSmartBlockOpener(strippedOpener);
-    if (!rawOpener) {
-      const settings = currentSettings();
-
-      // Optional Smart Enter for `On Error Resume Next`: insert a blank line + `On Error GoTo 0`
-      // unless a matching `On Error GoTo 0` already appears below in the same procedure (#472).
-      if (settings.smartEnterAutoOnErrorGoto0 && isOnErrorResumeNextLine(strippedOpener)) {
-        const strippedLines = lexerStrippedLines(model.getValue());
-        strippedLines[openerLineNumber - 1] = strippedOpener;
-        if (!isOnErrorGoto0Ahead(strippedLines, openerLineNumber - 1)) {
-          const insertion = buildOnErrorGoto0Insertion(normalized, model.getEOL());
-          this.applyBodyLine(
-            model,
-            bodyLineNumber,
-            bodyLine,
-            [],
-            insertion.replacementText,
-            insertion.bodyText.length,
-            insertion.bodyLineOffset,
-          );
-          return;
+    // Selective line-commit auto-styling (#570): runs only rules that are both enabled in Code
+    // Style and opted into on-Enter line-commit auto-styling. Strictly bounded to lines above
+    // the new body line so the caret never jumps while typing. While paused in Break Mode (#607),
+    // confine auto-styling to the newly committed line itself (skipping multi-line `align-declarations`
+    // over sibling existing `Dim` lines above it, which VBE7 refuses without Reset).
+    const inBreakMode = this.bridge.isInBreakMode();
+    const effectiveLineCommitConfig = inBreakMode
+      ? {
+          ...settings.codeStyle,
+          autoStyle: {
+            ...settings.codeStyle.autoStyle,
+            lineCommitRules: settings.codeStyle.autoStyle.lineCommitRules.filter(
+              (rule) => rule !== "align-declarations",
+            ),
+          },
         }
-      }
-
-      // Optional auto-alignment of `As` keywords on line commit (#468): aligns only the
-      // declaration block or multi-line parameter list above the new line so the caret never
-      // jumps while typing.
-      if (settings.autoAlignAsKeywords && /\bAs\b/i.test(openerLine)) {
-        const patch = alignAsBlockAtLine(model.getValue(), openerLineNumber);
-        if (patch && patch.endLine < bodyLineNumber) {
-          const endCol = model.getLineMaxColumn(patch.endLine);
-          const selections = this.editor.getSelections() ?? [];
+      : settings.codeStyle;
+    if (
+      effectiveLineCommitConfig.enabled &&
+      effectiveLineCommitConfig.autoStyle.onLineCommit &&
+      effectiveLineCommitConfig.autoStyle.lineCommitRules.length > 0
+    ) {
+      const patch = autoStyleCommittedLine(
+        model.getValue(),
+        activeOpenerLineNumber,
+        effectiveLineCommitConfig,
+      );
+      if (
+        patch &&
+        patch.endLine < activeBodyLineNumber &&
+        (!inBreakMode ||
+          (patch.startLine === activeOpenerLineNumber && patch.endLine === activeOpenerLineNumber))
+      ) {
+        const oldLineCount = patch.endLine - patch.startLine + 1;
+        const newLineCount = patch.text.split(/\r?\n/).length;
+        const lineDelta = newLineCount - oldLineCount;
+        const endCol = model.getLineMaxColumn(patch.endLine);
+        const selections = this.editor.getSelections() ?? [];
+        this.applying = true;
+        try {
+          markNotTyped(model);
           model.pushEditOperations(
             selections,
             [
@@ -575,8 +742,52 @@ class TypingAutomation {
                 text: patch.text,
               },
             ],
-            () => selections,
+            () =>
+              selections.map(
+                (sel) =>
+                  new monaco.Selection(
+                    sel.selectionStartLineNumber + lineDelta,
+                    sel.selectionStartColumn,
+                    sel.positionLineNumber + lineDelta,
+                    sel.positionColumn,
+                  ),
+              ),
           );
+        } finally {
+          this.applying = false;
+        }
+        activeOpenerLineNumber += lineDelta;
+        activeBodyLineNumber += lineDelta;
+      }
+    }
+
+    const openerLine = model.getLineContent(activeOpenerLineNumber);
+    const activeBodyLine = model.getLineContent(activeBodyLineNumber);
+    const headerEdit = procedureHeaderParensEdit(openerLine);
+    const normalized = headerEdit
+      ? `${openerLine.slice(0, headerEdit.startCol)}${headerEdit.newText}${openerLine.slice(headerEdit.endCol)}`
+      : openerLine;
+
+    const strippedOpener = lexerStrippedLine(normalized);
+    const rawOpener = detectSmartBlockOpener(strippedOpener);
+    if (!rawOpener) {
+      // Optional Smart Enter for `On Error Resume Next`: insert a blank line + `On Error GoTo 0`
+      // unless a matching `On Error GoTo 0` already appears below in the same procedure (#472).
+      if (settings.smartEnterAutoOnErrorGoto0 && isOnErrorResumeNextLine(strippedOpener)) {
+        const strippedLines = lexerStrippedLines(model.getValue());
+        strippedLines[activeOpenerLineNumber - 1] = strippedOpener;
+        if (!isOnErrorGoto0Ahead(strippedLines, activeOpenerLineNumber - 1)) {
+          const insertion = buildOnErrorGoto0Insertion(normalized, model.getEOL());
+          this.applyBodyLine(
+            model,
+            activeBodyLineNumber,
+            activeBodyLine,
+            [],
+            insertion.replacementText,
+            insertion.bodyText.length,
+            insertion.bodyLineOffset,
+          );
+          return;
         }
       }
 
@@ -591,29 +802,37 @@ class TypingAutomation {
 
       const source = model.getValue();
       const continuation = maybeComment
-        ? commentContinuationText(source, openerLineNumber - 1, settings.mirrorCommentSpacing)
+        ? commentContinuationText(source, activeOpenerLineNumber - 1, settings.mirrorCommentSpacing)
         : undefined;
       const lineText =
         continuation ??
-        (maybeWith ? withMemberContinuationText(source, openerLineNumber - 1) : undefined);
+        (maybeWith ? withMemberContinuationText(source, activeOpenerLineNumber - 1) : undefined);
       if (!lineText) {
         return;
       }
 
-      this.applyBodyLine(model, bodyLineNumber, bodyLine, [], lineText, lineText.length, 0);
+      this.applyBodyLine(
+        model,
+        activeBodyLineNumber,
+        activeBodyLine,
+        [],
+        lineText,
+        lineText.length,
+        0,
+      );
       return;
     }
 
-    const opener = applyNextVariableOption(rawOpener, currentSettings().smartEnterOmitNextVariable);
+    const opener = applyNextVariableOption(rawOpener, settings.smartEnterOmitNextVariable);
     const source = model.getValue();
     const strippedLines = lexerStrippedLines(source);
-    strippedLines[openerLineNumber - 1] = strippedOpener;
-    const closedAhead = isSmartBlockClosedAhead(strippedLines, openerLineNumber - 1, opener);
+    strippedLines[activeOpenerLineNumber - 1] = strippedOpener;
+    const closedAhead = isSmartBlockClosedAhead(strippedLines, activeOpenerLineNumber - 1, opener);
 
-    const rawInsertion = smartBlockInsertion(normalized, bodyLine, opener, {
+    const rawInsertion = smartBlockInsertion(normalized, activeBodyLine, opener, {
       eol: model.getEOL(),
       insertCloser: !closedAhead,
-      layout: currentSettings().blockLayout,
+      layout: settings.blockLayout,
 
       // THE DEVELOPER'S INDENT, not the analyzer's default.
       //
@@ -629,9 +848,9 @@ class TypingAutomation {
       ? [
           {
             range: new monaco.Range(
-              openerLineNumber,
+              activeOpenerLineNumber,
               headerEdit.startCol + 1,
-              openerLineNumber,
+              activeOpenerLineNumber,
               headerEdit.endCol + 1,
             ),
             text: headerEdit.newText,
@@ -641,8 +860,8 @@ class TypingAutomation {
 
     this.applyBodyLine(
       model,
-      bodyLineNumber,
-      bodyLine,
+      activeBodyLineNumber,
+      activeBodyLine,
       headerOperations,
       insertion.replacementText,
       insertion.bodyText.length,
@@ -652,7 +871,7 @@ class TypingAutomation {
     // The closer this Enter wrote is remembered, so a developer who types the same closer
     // above it has typed over it rather than written a second one (see absorbDuplicateCloser).
     if (!closedAhead) {
-      const closerLine = bodyLineNumber + insertion.replacementText.split(/\r?\n/).length - 1;
+      const closerLine = activeBodyLineNumber + insertion.replacementText.split(/\r?\n/).length - 1;
       if (
         closerLine <= model.getLineCount() &&
         closerKind(lexerStrippedLine(model.getLineContent(closerLine))) ===
@@ -962,7 +1181,141 @@ class TypingAutomation {
     return true;
   }
 
-  /** The paired rename when an edit touches a simple For/Next iterator: local, deferred out of the content event. */
+  /**
+   * Synchronous gate for `alignSelectCaseClause` so that if Monaco fires a follow-up whitespace
+   * auto-indent event in the same tick (for example on `End Select`), the queued structural pass
+   * still runs against the final line text without being canceled by the intermediate version bump.
+   */
+  private shouldScheduleSelectCaseAlign(
+    model: monaco.editor.ITextModel,
+    lineNumber: number,
+    change: monaco.editor.IModelContentChange,
+  ): boolean {
+    if (lineNumber < 1 || lineNumber > model.getLineCount()) {
+      this.lastAutoCaseAdjust = null;
+      return false;
+    }
+    if (change.text.trim().length === 0) {
+      return false;
+    }
+    const lineText = model.getLineContent(lineNumber);
+    const pending = this.lastAutoCaseAdjust;
+    if (pending && pending.model === model && pending.line === lineNumber) {
+      if (isCaseIdentifierContinuation(lineText)) {
+        return true;
+      }
+    }
+    const trimmed = lineText.trimStart();
+    return (
+      /^case(?![\p{L}\p{M}\p{N}_])/iu.test(trimmed) ||
+      /^end[ \t]+select(?![\p{L}\p{M}\p{N}_])/iu.test(trimmed)
+    );
+  }
+
+  /**
+   * Aligns a newly typed or accepted `Case` / `End Select` keyword structurally to its enclosing
+   * `Select Case` opener, honoring Code Style's `indent.case` setting (#652). Also restores body
+   * indent if the very next keystroke turns `case` into an identifier (such as `caseCount`).
+   */
+  private alignSelectCaseClause(
+    model: monaco.editor.ITextModel,
+    lineNumber: number,
+    change: monaco.editor.IModelContentChange,
+  ): void {
+    if (
+      this.editor.getModel() !== model ||
+      model.isDisposed() ||
+      this.applying ||
+      this.bridge.isApplyingHostEdit ||
+      lineNumber < 1 ||
+      lineNumber > model.getLineCount()
+    ) {
+      return;
+    }
+
+    const lineText = model.getLineContent(lineNumber);
+    const currentIndent = /^[ \t]*/.exec(lineText)?.[0] ?? "";
+
+    const pending = this.lastAutoCaseAdjust;
+    if (pending && pending.model === model && pending.line === lineNumber) {
+      if (currentIndent === pending.toIndent && isCaseIdentifierContinuation(lineText)) {
+        this.lastAutoCaseAdjust = null;
+        this.applying = true;
+        try {
+          this.editor.executeEdits("xlide-select-case-indent", [
+            {
+              range: new monaco.Range(lineNumber, 1, lineNumber, currentIndent.length + 1),
+              text: pending.fromIndent,
+            },
+          ]);
+        } finally {
+          this.applying = false;
+        }
+        return;
+      }
+      if (change.range.startColumn > currentIndent.length + 5) {
+        this.lastAutoCaseAdjust = null;
+      }
+    } else if (pending) {
+      this.lastAutoCaseAdjust = null;
+    }
+
+    const indentCaseArms = shouldIndentCaseArms(currentSettings().codeStyle);
+    const resolution = resolveSelectCaseLineIndent(
+      model.getLinesContent(),
+      lineNumber - 1,
+      indentUnitOf(),
+      indentCaseArms,
+    );
+    if (!resolution) {
+      return;
+    }
+
+    if (!editTouchesSelectCaseKeyword(change.range.startColumn, change.text, resolution)) {
+      return;
+    }
+
+    const prevIndent =
+      this.prevLineIndent &&
+      this.prevLineIndent.model === model &&
+      this.prevLineIndent.line === lineNumber
+        ? this.prevLineIndent.indent
+        : currentIndent;
+
+    if (resolution.kind === "case") {
+      if (resolution.expectedIndent !== prevIndent) {
+        this.lastAutoCaseAdjust = {
+          model,
+          line: lineNumber,
+          fromIndent: prevIndent,
+          toIndent: resolution.expectedIndent,
+        };
+      } else {
+        this.lastAutoCaseAdjust = null;
+      }
+    }
+
+    if (currentIndent === resolution.expectedIndent) {
+      return;
+    }
+
+    this.applying = true;
+    try {
+      this.editor.executeEdits("xlide-select-case-indent", [
+        {
+          range: new monaco.Range(lineNumber, 1, lineNumber, currentIndent.length + 1),
+          text: resolution.expectedIndent,
+        },
+      ]);
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  /**
+   * One-way paired rename when an edit touches a `For` / `For Each` loop iterator (#574):
+   * syncs a matching explicit `Next <var>` closer, never mutating the `For` line when editing `Next`.
+   */
   private maybeLoopSync(
     model: monaco.editor.ITextModel,
     change: monaco.editor.IModelContentChange,
@@ -977,7 +1330,7 @@ class TypingAutomation {
     }
 
     const line = Math.min(change.range.startLineNumber, model.getLineCount());
-    if (!LOOP_LINE.test(model.getLineContent(line))) {
+    if (!isForLoopOpenerLine(model.getLineContent(line))) {
       return;
     }
 
@@ -987,7 +1340,7 @@ class TypingAutomation {
     );
     const offset = model.getOffsetAt({ lineNumber: line, column });
 
-    const edit = resolveLoopIteratorSyncEdit(model.getValue(), offset);
+    const edit = resolveForLoopIteratorSyncEdit(model.getValue(), offset);
     if (!edit) {
       return;
     }
@@ -1019,6 +1372,8 @@ class TypingAutomation {
     const previous = this.candidate;
     if (previous && previous.model === model) {
       if (previous.position.lineNumber !== event.position.lineNumber) {
+        this.lastAutoCaseAdjust = null;
+        this.captureLandingLineIndent(model, event.position.lineNumber);
         // A typed closer over the one Smart Enter wrote replaces that line outright, already in
         // the inserted one's spelling, so there is nothing left of it to recase.
         if (this.absorbDuplicateCloser(model, previous.position.lineNumber)) {
@@ -1093,10 +1448,33 @@ class TypingAutomation {
     }
     this.timers.clear();
     this.touched.clear();
+    this.settledHeaderVersion.clear();
+    this.lastAutoCaseAdjust = null;
+    this.prevLineIndent = null;
 
     const model = this.editor.getModel();
     const position = this.editor.getPosition();
     this.candidate = model && position ? { model, position } : null;
+    if (model && position) {
+      this.captureLandingLineIndent(model, position.lineNumber);
+    }
+  }
+
+  private captureLandingLineIndent(model: monaco.editor.ITextModel, lineNumber: number): void {
+    if (lineNumber < 1 || lineNumber > model.getLineCount()) {
+      this.prevLineIndent = null;
+      return;
+    }
+    const lineText = model.getLineContent(lineNumber);
+    if (/^case(?![\p{L}\p{M}\p{N}_])/iu.test(lineText.trimStart())) {
+      this.prevLineIndent = null;
+      return;
+    }
+    this.prevLineIndent = {
+      model,
+      line: lineNumber,
+      indent: /^[ \t]*/.exec(lineText)?.[0] ?? "",
+    };
   }
 
   private forgetModel(model: monaco.editor.ITextModel): void {
@@ -1110,6 +1488,11 @@ class TypingAutomation {
     for (const key of [...this.touched]) {
       if (key.startsWith(prefix)) {
         this.touched.delete(key);
+      }
+    }
+    for (const key of [...this.settledHeaderVersion.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.settledHeaderVersion.delete(key);
       }
     }
   }

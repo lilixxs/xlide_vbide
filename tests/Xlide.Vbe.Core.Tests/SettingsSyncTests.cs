@@ -18,6 +18,7 @@ public sealed class SettingsSyncTests
             IgnoredProjects = [@"C:\secret\book.xlsm"],
             SyncEngine = "git",
             LanguageWelcomeDismissed = true,
+            CodeStyleWelcomeDismissed = true,
             EditorKeybindings = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["format.document"] = "Ctrl+Alt+F"
@@ -65,6 +66,7 @@ public sealed class SettingsSyncTests
         Assert.False(envelope.Settings.ContainsKey("api.enabled"));
         Assert.False(envelope.Settings.ContainsKey("sync.engine"));
         Assert.False(envelope.Settings.ContainsKey("language.welcomeDismissed"));
+        Assert.False(envelope.Settings.ContainsKey("codeStyle.welcomeDismissed"));
         Assert.True(envelope.UiState.ContainsKey("snippets"));
         Assert.False(envelope.UiState.ContainsKey("paneLayout"));
     }
@@ -78,7 +80,8 @@ public sealed class SettingsSyncTests
             ApiEnabled = true,
             IgnoredProjects = [@"D:\work\private.xlsm"],
             SyncEngine = "git",
-            LanguageWelcomeDismissed = true
+            LanguageWelcomeDismissed = true,
+            CodeStyleWelcomeDismissed = true
         };
 
         var maliciousJson = """
@@ -89,7 +92,8 @@ public sealed class SettingsSyncTests
                 "editor.vimMode": true,
                 "api.enabled": false,
                 "projects.ignored": ["C:\\other.xlsm"],
-                "sync.engine": "folder"
+                "sync.engine": "folder",
+                "codeStyle.welcomeDismissed": false
               },
               "uiState": {}
             }
@@ -103,6 +107,7 @@ public sealed class SettingsSyncTests
         Assert.Equal([@"D:\work\private.xlsm"], applied.IgnoredProjects);
         Assert.Equal("git", applied.SyncEngine);
         Assert.True(applied.LanguageWelcomeDismissed);
+        Assert.True(applied.CodeStyleWelcomeDismissed);
     }
 
     [Fact]

@@ -21,8 +21,8 @@ public static class SettingsBackupSerializer
     /// </summary>
     public static readonly IReadOnlySet<string> ExcludedSettingsKeys = new HashSet<string>(StringComparer.Ordinal)
     {
-        "projects.ignored", "api.enabled", "sync.engine", "language.welcomeDismissed", "explorer.pinPersonalToBottom",
-        "format.useTabs", "format.canonicalKeywords"
+        "projects.ignored", "api.enabled", "sync.engine", "language.welcomeDismissed", "codeStyle.welcomeDismissed",
+        "explorer.pinPersonalToBottom", "format.useTabs", "format.canonicalKeywords"
     };
     public const string KeyCustomThemes = "appearance.customThemes";
     public const string KeyKeybindings = "editor.keybindings";
@@ -313,7 +313,8 @@ public static class SettingsBackupSerializer
             IgnoredProjects = current.IgnoredProjects,
             ApiEnabled = current.ApiEnabled,
             SyncEngine = current.SyncEngine,
-            LanguageWelcomeDismissed = current.LanguageWelcomeDismissed
+            LanguageWelcomeDismissed = current.LanguageWelcomeDismissed,
+            CodeStyleWelcomeDismissed = current.CodeStyleWelcomeDismissed
         };
     }
 

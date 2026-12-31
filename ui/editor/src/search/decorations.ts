@@ -1,5 +1,10 @@
 import * as monaco from "monaco-editor/editor/editor.api.js";
 
+interface DismissedTrackerRecord {
+  model: monaco.editor.ITextModel;
+  items: Array<{ id: string; wasEmpty: boolean; token: number }>;
+}
+
 /**
  * Manages Monaco decoration collections per editor for search matches, the active match,
  * visual scope bounds, and tracked selection ranges.
@@ -21,6 +26,11 @@ export class SearchDecorations {
     monaco.editor.IStandaloneCodeEditor,
     monaco.editor.IEditorDecorationsCollection
   >();
+  private readonly dismissedTrackersBy = new Map<
+    monaco.editor.IStandaloneCodeEditor,
+    DismissedTrackerRecord
+  >();
+  private nextDismissedToken = 0;
 
   private getCollection(
     map: Map<monaco.editor.IStandaloneCodeEditor, monaco.editor.IEditorDecorationsCollection>,
@@ -48,6 +58,9 @@ export class SearchDecorations {
       for (const collection of this.selectionTrackersBy.values()) {
         collection.clear();
       }
+      for (const editor of [...this.dismissedTrackersBy.keys()]) {
+        this.clearDismissed(editor);
+      }
     }
   }
 
@@ -60,6 +73,8 @@ export class SearchDecorations {
     this.scopeDecorationsBy.delete(editor);
     this.selectionTrackersBy.get(editor)?.clear();
     this.selectionTrackersBy.delete(editor);
+    this.clearDismissed(editor);
+    this.dismissedTrackersBy.delete(editor);
   }
 
   clearMatches(editor: monaco.editor.IStandaloneCodeEditor): void {
@@ -95,6 +110,97 @@ export class SearchDecorations {
       .filter((r) => !r.isEmpty());
   }
 
+  clearDismissed(editor: monaco.editor.IStandaloneCodeEditor): void {
+    const record = this.dismissedTrackersBy.get(editor);
+    if (!record) {
+      return;
+    }
+    if (!record.model.isDisposed() && record.items.length > 0) {
+      record.model.deltaDecorations(
+        record.items.map((item) => item.id),
+        [],
+      );
+    }
+    this.dismissedTrackersBy.delete(editor);
+  }
+
+  addDismissedRange(editor: monaco.editor.IStandaloneCodeEditor, range: monaco.IRange): number {
+    const model = editor.getModel();
+    if (!model || model.isDisposed()) {
+      return 0;
+    }
+    const existing = this.dismissedTrackersBy.get(editor);
+    if (existing && existing.model !== model) {
+      this.clearDismissed(editor);
+    }
+    const surviving: Array<{ range: monaco.Range; wasEmpty: boolean; token: number }> = [];
+    const current = this.dismissedTrackersBy.get(editor);
+    if (current && current.model === model) {
+      for (const item of current.items) {
+        const liveRange = model.getDecorationRange(item.id);
+        if (liveRange && (item.wasEmpty || !liveRange.isEmpty())) {
+          surviving.push({ range: liveRange, wasEmpty: item.wasEmpty, token: item.token });
+        }
+      }
+    }
+    const lifted = monaco.Range.lift(range);
+    const token = ++this.nextDismissedToken;
+    surviving.push({ range: lifted, wasEmpty: lifted.isEmpty(), token });
+    const prevIds = current && current.model === model ? current.items.map((i) => i.id) : [];
+    const nextIds = model.deltaDecorations(
+      prevIds,
+      surviving.map((s) => ({
+        range: s.range,
+        options: {
+          stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+        },
+      })),
+    );
+    this.dismissedTrackersBy.set(editor, {
+      model,
+      items: surviving.map((s, idx) => ({
+        id: nextIds[idx]!,
+        wasEmpty: s.wasEmpty,
+        token: s.token,
+      })),
+    });
+    return token;
+  }
+
+  getDismissedRanges(editor: monaco.editor.IStandaloneCodeEditor): monaco.Range[] {
+    const model = editor.getModel();
+    const record = this.dismissedTrackersBy.get(editor);
+    if (!model || model.isDisposed() || !record || record.model !== model) {
+      return [];
+    }
+    const ranges: monaco.Range[] = [];
+    for (const item of record.items) {
+      const r = model.getDecorationRange(item.id);
+      if (r && (item.wasEmpty || !r.isEmpty())) {
+        ranges.push(r);
+      }
+    }
+    return ranges;
+  }
+
+  getDismissedRangesByToken(
+    editor: monaco.editor.IStandaloneCodeEditor,
+  ): Map<number, monaco.Range> {
+    const out = new Map<number, monaco.Range>();
+    const model = editor.getModel();
+    const record = this.dismissedTrackersBy.get(editor);
+    if (!model || model.isDisposed() || !record || record.model !== model) {
+      return out;
+    }
+    for (const item of record.items) {
+      const r = model.getDecorationRange(item.id);
+      if (r && (item.wasEmpty || !r.isEmpty())) {
+        out.set(item.token, r);
+      }
+    }
+    return out;
+  }
+
   setScopeDecorations(
     editor: monaco.editor.IStandaloneCodeEditor,
     decorations: monaco.editor.IModelDeltaDecoration[],
@@ -108,7 +214,7 @@ export class SearchDecorations {
 
   setMatches(
     editor: monaco.editor.IStandaloneCodeEditor,
-    matches: readonly monaco.editor.FindMatch[],
+    matches: readonly { readonly range: monaco.Range }[],
     currentIndex: number,
   ): void {
     this.getCollection(this.decorationsBy, editor).set(
@@ -129,7 +235,7 @@ export class SearchDecorations {
 
   setCurrentMatch(
     editor: monaco.editor.IStandaloneCodeEditor,
-    active: monaco.editor.FindMatch | undefined,
+    active: { readonly range: monaco.Range } | undefined,
   ): void {
     this.getCollection(this.currentDecorationsBy, editor).set(
       active

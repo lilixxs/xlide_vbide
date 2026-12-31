@@ -2,7 +2,7 @@
 
 XLIDE supports localization across the VBA / Power Query analyzer and the Visual Basic Editor WebView2 interface in **24 languages** (including LTR and RTL scripts), sorted alphabetically (A to Z) by English language name.
 
-> **Note:** Non-English locale files shipped with XLIDE are currently AI generated. If you spot an awkward phrasing, mistranslation, or technical inaccuracy, please open an issue or pull request at [WilliamSmithEdward/xlide_vbide](https://github.com/WilliamSmithEdward/xlide_vbide/issues).
+> **Note:** Non-English locale files shipped with XLIDE are initially AI generated, with community-reviewed improvements (including Japanese reviewed by [@oe-jp](https://github.com/oe-jp)). If you spot an awkward phrasing, mistranslation, or technical inaccuracy, please open an issue or pull request at [WilliamSmithEdward/xlide_vbide](https://github.com/WilliamSmithEdward/xlide_vbide/issues).
 
 ## Shipped Languages (24)
 
@@ -37,10 +37,10 @@ XLIDE supports localization across the VBA / Power Query analyzer and the Visual
 
 All locale catalogs live inside the top-level `locales/` folder and are bundled directly into `ui/editor/dist/locales/` during the editor build so localization works completely offline:
 
-1. **`locales/<bcp47>.json`** (shared analyzer catalog, 2,381 keys, synchronized with `WilliamSmithEdward/xlide_vscode`):
+1. **`locales/<bcp47>.json`** (shared analyzer catalog, 2,444 keys, synchronized with `WilliamSmithEdward/xlide_vscode`):
    - Covers `vba.diag.*`, `pq.diag.*`, `vba.fix.*`, `vba.hover.*`, `vba.refactor.*`, and `rule.*.title`.
    - Loaded by `xlide-engine` when the active language changes via `workspace/setLocale`.
-2. **`locales/ui.<bcp47>.json`** (Visual Basic Editor WebView2 UI and engine-synthesized quick-fix catalog, 3,365 keys):
+2. **`locales/ui.<bcp47>.json`** (Visual Basic Editor WebView2 UI and engine-synthesized quick-fix catalog, 3,773 keys):
    - Covers `ui.vbide.*`, `ui.views.*`, `ui.webviews.*`, `ui.commands.*`, and `ui.engine.*` (toolbar, dock panes, Explorer, Outline, Problems, Properties, Immediate, Locals, Watch, Search & Replace, Settings, Analyzer Rules, Snippets, References, Quick Open, CodeLens, and Object Browser).
    - Canonical English (`en`) templates live in `ui/editor/src/i18nCatalog.ts`, and startup welcome dialog copy lives in `ui/editor/src/i18n.ts`.
 
@@ -49,7 +49,7 @@ Any key omitted or left empty in a locale file automatically falls back to canon
 ## Translation Rules
 
 1. **Preserve every `{placeholder}` name verbatim in ASCII.** Placeholders are named (for example `{name}`, `{title}`, `{line}`, `{count}`) so you can reorder clauses naturally in the target language, while keeping the exact same set of placeholder names as the canonical English template.
-2. **Keep VBA and Power Query (M) syntax in English.** Keywords (`Option Explicit`, `Dim`, `Set`, `ByVal`, `ByRef`, `ParamArray`, `vbNullString`, `let`, `in`, `each`), host object/member names (`Workbook`, `Range`, `Collection`), product identifiers (`XLIDE`, `Excel`, `Word`, `PowerPoint`, `Access`, `Power Query`, `VBA`, `VBE`, `UserForm`), and rule codes must remain untranslated.
+2. **Keep VBA and Power Query (M) syntax in English.** Keywords (`Option Explicit`, `Dim`, `Set`, `ByVal`, `ByRef`, `ParamArray`, `vbNullString`, `let`, `in`, `each`), host object/member names (`Workbook`, `Range`, `Collection`), product identifiers (`XLIDE`, `Excel`, `Word`, `PowerPoint`, `Access`, `Power Query`, `VBA`, `VBE`), and rule codes must remain untranslated. Component-type UI labels such as `UserForm` may be localized where native VBE translates them (for example `ユーザー フォーム` in Japanese, `用户窗体` in Simplified Chinese, `使用者表單` in Traditional Chinese, and `사용자 정의 폼` in Korean) or kept as `UserForm` to match the target VBE edition.
 3. **Keep VBE error numbers and keyboard shortcuts intact.** Error numbers (`'9'`, `'13'`, `'91'`, `'424'`) and shortcut chords (`Ctrl+S`, `Ctrl+Shift+O`, `F5`, `Shift+F8`) must stay unchanged.
 4. **No em dashes or stray control characters.** Save all files as UTF-8 without BOM.
 

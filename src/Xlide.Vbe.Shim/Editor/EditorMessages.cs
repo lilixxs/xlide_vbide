@@ -217,6 +217,16 @@ public sealed record FormMarkupControl(
 /// </summary>
 public sealed record ClearDocumentMessage([property: JsonPropertyName("type")] string Type);
 
+/// <summary>
+/// Re-keys an open project's tabs, Monaco models, breakpoints, and bookmarks in place when an
+/// unsaved workbook (<c>Book1</c>) is saved under a new file name (<c>Save As</c>) (#658).
+/// </summary>
+public sealed record RenameProjectMessage(
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("oldProject")] string OldProject,
+    [property: JsonPropertyName("newProject")] string NewProject
+);
+
 /// <summary>One squiggle. Positions are one-based lines and columns, as the surface expects.</summary>
 public sealed record EditorMarker(
     [property: JsonPropertyName("startLine")] int StartLine,
@@ -274,7 +284,10 @@ public sealed record SetCaretMessage(
     )] string? Module = null,
     [property: JsonPropertyName("project"), JsonIgnore(
         Condition = JsonIgnoreCondition.WhenWritingNull
-    )] string? Project = null
+    )] string? Project = null,
+    [property: JsonPropertyName("preserveFocus"), JsonIgnore(
+        Condition = JsonIgnoreCondition.WhenWritingNull
+    )] bool? PreserveFocus = null
 );
 
 /// <summary>
@@ -380,8 +393,18 @@ public sealed record SetSettingsMessage(
     [property: JsonPropertyName("hiddenPaneBadges")] string[]? HiddenPaneBadges = null,
     /// <summary>Explorer folder auto-collapse mode: "keepOpen", "onEditorFollow", or "always" (#562).</summary>
     [property: JsonPropertyName("explorerFolderAutoCollapse")] string ExplorerFolderAutoCollapse = "keepOpen",
+    /// <summary>Explorer module auto-collapse mode: "always", "onEditorFollow", or "keepOpen" (#579).</summary>
+    [property: JsonPropertyName("explorerModuleAutoCollapse")] string ExplorerModuleAutoCollapse = "always",
     /// <summary>Call Stack display mode: "current" or "fullChain" (#560).</summary>
-    [property: JsonPropertyName("callStackMode")] string CallStackMode = "current"
+    [property: JsonPropertyName("callStackMode")] string CallStackMode = "current",
+    /// <summary>VBA Code Style configuration (presets, rule overrides, auto-style triggers) (#570).</summary>
+    [property: JsonPropertyName("codeStyle")] CodeStyleSettings? CodeStyle = null,
+    /// <summary>Whether the startup Code Style welcome popup has been dismissed.</summary>
+    [property: JsonPropertyName("codeStyleWelcomeDismissed")] bool CodeStyleWelcomeDismissed = false,
+    /// <summary>Whether clicking or selecting a word highlights other matching occurrences (#609).</summary>
+    [property: JsonPropertyName("highlightOccurrences")] bool HighlightOccurrences = true,
+    /// <summary>Word navigation style for Ctrl+Right / Left: "wordStart" (Windows / VBE) or "wordEnd" (VS Code) (#634).</summary>
+    [property: JsonPropertyName("wordNavigation")] string WordNavigation = "wordStart"
 );
 
 /// <summary>One frame in the Break-Mode Call Stack pane (#560).</summary>
@@ -424,15 +447,28 @@ public sealed record SearchResultMessage(
     [property: JsonPropertyName("matches")] SurfaceSearchMatch[] Matches,
     [property: JsonPropertyName("truncated")] bool Truncated,
     [property: JsonPropertyName("replaced")] int Replaced = 0,
-    [property: JsonPropertyName("invalid")] bool Invalid = false
+    [property: JsonPropertyName("invalid")] bool Invalid = false,
+    [property: JsonPropertyName("singleModule"), JsonIgnore(
+        Condition = JsonIgnoreCondition.WhenWritingNull
+    )] string? SingleModule = null,
+    [property: JsonPropertyName("singleProject"), JsonIgnore(
+        Condition = JsonIgnoreCondition.WhenWritingNull
+    )] string? SingleProject = null
 );
+
+/// <summary>Identifies one specific search match coordinate for selective or single-match replacement (#644).</summary>
+public readonly record struct SearchReplaceTarget(string? Project, string Module, int Line, int Column);
 
 /// <summary>One row of the Watch panel: a watch expression and where it stands.</summary>
 public sealed record SurfaceWatchRow(
     [property: JsonPropertyName("expression")] string Expression,
     [property: JsonPropertyName("value")] string Value,
     [property: JsonPropertyName("kind")] string Kind,
-    [property: JsonPropertyName("context")] string Context
+    [property: JsonPropertyName("context")] string Context,
+    [property: JsonPropertyName("depth")] int Depth = 0,
+    [property: JsonPropertyName("expandable")] bool Expandable = false,
+    [property: JsonPropertyName("expanded")] bool Expanded = false,
+    [property: JsonPropertyName("nativeIndex")] int NativeIndex = -1
 );
 
 /// <summary>
@@ -492,17 +528,21 @@ public sealed record SetThemeMessage(
     [property: JsonPropertyName("language")] string Language = "en"
 );
 
-/// <summary>Which debug mode the editor is in: design, run, or break.</summary>
+/// <summary>Which debug mode the editor is in: design, run, or break, plus ambient deferred-edit status (#607).</summary>
 public sealed record SetDebugStateMessage(
     [property: JsonPropertyName("type")] string Type,
-    [property: JsonPropertyName("mode")] string Mode
+    [property: JsonPropertyName("mode")] string Mode,
+    [property: JsonPropertyName("pendingEdits")] string? PendingEdits = null,
+    [property: JsonPropertyName("blockingModule")] string? BlockingModule = null,
+    [property: JsonPropertyName("blockingReason")] string? BlockingReason = null
 );
 
-/// <summary>The Watch panel's rows, replaced whole; stopped false is the idle state.</summary>
+/// <summary>The Watch panel's rows, replaced whole, with the active paused context when stopped (#636).</summary>
 public sealed record SetWatchesMessage(
     [property: JsonPropertyName("type")] string Type,
     [property: JsonPropertyName("stopped")] bool Stopped,
-    [property: JsonPropertyName("rows")] SurfaceWatchRow[] Rows
+    [property: JsonPropertyName("rows")] SurfaceWatchRow[] Rows,
+    [property: JsonPropertyName("context")] string? Context = null
 );
 
 /// <summary>
@@ -515,11 +555,15 @@ public sealed record ConfirmCloseMessage(
     [property: JsonPropertyName("project")] string? Project
 );
 
-/// <summary>A code edit cannot be applied without ending the paused VBA run.</summary>
+/// <summary>A code edit cannot be applied without ending the paused VBA run (#607).</summary>
 public sealed record ConfirmBreakEditMessage(
     [property: JsonPropertyName("type")] string Type,
     [property: JsonPropertyName("name")] string Name,
-    [property: JsonPropertyName("project")] string? Project
+    [property: JsonPropertyName("project")] string? Project,
+    [property: JsonPropertyName("reason")] string? Reason = null,
+    [property: JsonPropertyName("followUp")] string? FollowUp = null,
+    [property: JsonPropertyName("closeModule")] string? CloseModule = null,
+    [property: JsonPropertyName("closeProject")] string? CloseProject = null
 );
 
 /// <summary>Shared per-user UI state for a fresh process's browser profile.</summary>
@@ -766,7 +810,10 @@ public sealed record SetCurrentLineMessage(
 /// <summary>Every line in the shown module that carries a breakpoint.</summary>
 public sealed record SetBreakpointsMessage(
     [property: JsonPropertyName("type")] string Type,
-    [property: JsonPropertyName("lines")] int[] Lines
+    [property: JsonPropertyName("lines")] int[] Lines,
+    [property: JsonPropertyName("module")] string? Module = null,
+    [property: JsonPropertyName("project")] string? Project = null,
+    [property: JsonPropertyName("clearAll")] bool ClearAll = false
 );
 
 /// <summary>
@@ -1277,7 +1324,10 @@ public sealed record OutlineResultMessage(
     [property: JsonPropertyName("failed")] bool Failed = false,
     [property: JsonPropertyName("symbols"), JsonIgnore(
         Condition = JsonIgnoreCondition.WhenWritingNull
-    )] SurfaceOutlineProcedure[]? Symbols = null
+    )] SurfaceOutlineProcedure[]? Symbols = null,
+    [property: JsonPropertyName("fallback"), JsonIgnore(
+        Condition = JsonIgnoreCondition.WhenWritingDefault
+    )] bool Fallback = false
 );
 
 /// <summary>One event of a code-window object, with the parameters its handler declares (#101).</summary>
@@ -1411,6 +1461,13 @@ public sealed record PowerQueryApplySaveMessage(
     [property: JsonPropertyName("project")] string? Project
 );
 
+/// <summary>Asks the page to format the active VBA module with Code Style rules before saving (#570).</summary>
+public sealed record FormatBeforeSaveMessage(
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("moduleName")] string ModuleName,
+    [property: JsonPropertyName("project")] string? Project
+);
+
 /// <summary>
 /// The project's own words for the tokenizer: names that denote types and names that denote
 /// procedures, so a name reads as what it is wherever it appears.
@@ -1469,6 +1526,7 @@ public sealed record ReferenceMapResultMessage(
 [JsonSerializable(typeof(FormMarkupProperty))]
 [JsonSerializable(typeof(FormMarkupEnumMember))]
 [JsonSerializable(typeof(ClearDocumentMessage))]
+[JsonSerializable(typeof(RenameProjectMessage))]
 [JsonSerializable(typeof(SetDiagnosticsMessage))]
 [JsonSerializable(typeof(RevealLineMessage))]
 [JsonSerializable(typeof(SetCaretMessage))]
@@ -1535,6 +1593,10 @@ public sealed record ReferenceMapResultMessage(
 [JsonSerializable(typeof(PowerQueryResultMessage))]
 [JsonSerializable(typeof(PowerQueryStampMessage))]
 [JsonSerializable(typeof(PowerQueryApplySaveMessage))]
+[JsonSerializable(typeof(FormatBeforeSaveMessage))]
+[JsonSerializable(typeof(CodeStyleSettings))]
+[JsonSerializable(typeof(CodeStyleRuleOverride))]
+[JsonSerializable(typeof(CodeStyleAutoStyleSettings))]
 [JsonSerializable(typeof(SurfaceCodeAction))]
 [JsonSerializable(typeof(CodeActionResultMessage))]
 [JsonSerializable(typeof(SurfaceRefactorVerdict))]

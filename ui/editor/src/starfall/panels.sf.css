@@ -10,20 +10,12 @@
 @template xl-panel implements xl-panel-container-contract {
   @block layout {
     @include xl-panel-shell-rules();
-
-    &[hidden] {
-      display: none;
-    }
   }
 }
 
 @template xl-panel-list implements xl-scroll-list-contract {
   @block layout {
     @include xl-scroll-list-rules();
-
-    &[hidden] {
-      display: none;
-    }
   }
 
   @variant tool {
@@ -83,10 +75,6 @@
     padding: 4px 10px;
     min-width: 0;
     border-bottom: 1px solid $color.border-subtle;
-
-    &[hidden] {
-      display: none;
-    }
 
     & button {
       display: inline-flex;
@@ -216,7 +204,7 @@
   }
 
   @variant cols4 {
-    grid-template-columns: fit-content(25%) fit-content(35%) fit-content(15%) fit-content(25%) 1fr;
+    grid-template-columns: fit-content(25%) fit-content(30%) fit-content(25%) fit-content(20%) 1fr;
   }
 
   @slot row {
@@ -231,6 +219,18 @@
 
     &:not(.locals-header):hover {
       background: $color.hover;
+    }
+
+    &.watch-selected {
+      background: $color.accent | alpha(14%);
+    }
+
+    & .watch-value-sentinel {
+      color: $color.muted;
+    }
+
+    & .watch-context-mismatch {
+      color: $color.warning;
     }
   }
 
@@ -341,6 +341,10 @@
     color: $color.muted;
   }
 
+  @variant banner {
+    border-bottom: 1px solid $color.border-subtle;
+  }
+
   @slot act {
     @include xl-panel-empty-act-rules();
 
@@ -373,10 +377,6 @@
     border-bottom: 1px solid $color.border-subtle;
     white-space: nowrap;
     overflow: hidden;
-
-    &[hidden] {
-      display: none;
-    }
   }
 
   @slot name {
@@ -485,10 +485,6 @@
     background: $color.accent | alpha(12%);
     border-bottom: 1px solid $color.border;
     font-size: 12px;
-
-    &[hidden] {
-      display: none;
-    }
   }
 
   @slot text {
@@ -533,9 +529,5 @@
     line-height: 1.45;
     white-space: pre;
     tab-size: 4;
-
-    &[hidden] {
-      display: none;
-    }
   }
 }

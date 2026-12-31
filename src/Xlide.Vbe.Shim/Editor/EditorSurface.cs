@@ -44,10 +44,12 @@ internal sealed partial class EditorSurface : IDisposable
     private sealed class OpenDoc
     {
         public required string Module { get; set; }
-        public string? Project { get; init; }
+        public string? Project { get; set; }
         public required string Text { get; set; }
+        public string? NativeBaseline { get; set; }
         public bool Unwritten { get; set; }
-        public bool WriteRefused { get; set; }
+        public bool DeferredInBreak { get; set; }
+        public bool ClosedWhileDeferred { get; set; }
 
         /// <summary>
         /// Whether the engine mirrors this document's text, which is what makes an edit worth
@@ -119,6 +121,32 @@ internal sealed partial class EditorSurface : IDisposable
     /// </summary>
     public Func<string, string?, bool>? CommitsOnLineLeave { get; set; }
 
+    /// <summary>
+    /// Fast check (zero COM) asked on every keystroke whether native writeback should be deferred
+    /// while VBA is paused in Break Mode (#607).
+    /// </summary>
+    public Func<bool>? DefersWriteInBreakMode { get; set; }
+
+    /// <summary>
+    /// Authoritative check asked on passive flushes so a write timer armed moments before hitting
+    /// a breakpoint never writes or prompts during Break Mode (#607).
+    /// </summary>
+    public Func<bool>? IsHostInBreakMode { get; set; }
+
+    /// <summary>
+    /// Raised when a document enters or leaves break-deferred dirty state (first deferred edit,
+    /// Undo back to the native baseline, or host-staged deferred edit) so tab dirty dots and
+    /// mapped debug markers refresh immediately without per-keystroke COM work (#607).
+    /// </summary>
+    public Action? DeferredEditStateChanged { get; set; }
+
+    /// <summary>
+    /// Raised when the page applies a VBE-adopted line rewrite (<c>adoptLines</c>) that already
+    /// matches the committed native module, so clean saved baselines update without re-writing
+    /// or re-dirtying the workbook (#658).
+    /// </summary>
+    public Action<string, string?, string, string>? AdoptedTextSynced { get; set; }
+
     /// <summary>Typing is held for the caret to leave its line; see <see cref="CommitsOnLineLeave"/>.</summary>
     private (string DocKey, int CaretLine)? _heldForLineLeave;
 
@@ -156,9 +184,9 @@ internal sealed partial class EditorSurface : IDisposable
     /// null or "code" activates the module's code pane, "design" a form's designer tab.</summary>
     public Action<string, string?, string?>? ModuleRequested { get; set; }
 
-    /// <summary>Raised when the developer wants to be taken to a place, with the workbook when
-    /// the asker knows it.</summary>
-    public Action<string, int, int, string?>? NavigateRequested { get; set; }
+    /// <summary>Raised when the developer wants to be taken to a place, with the workbook and
+    /// optional exclusive end column when the asker knows them.</summary>
+    public Action<string, int, int, string?, int?>? NavigateRequested { get; set; }
 
     /// <summary>Raised when the developer chooses a command the editor owns.</summary>
     /// <summary>
@@ -172,6 +200,12 @@ internal sealed partial class EditorSurface : IDisposable
 
     /// <summary>Raised when the developer edits a variable value inline in the Locals panel during Break Mode (#549).</summary>
     public Action<int, string, string>? SetLocalValueRequested { get; set; }
+
+    /// <summary>Raised when the developer confirms the Break-Mode edit Reset dialog (#607): (followUp, closeModule, closeProject).</summary>
+    public Action<string?, string?, string?>? BreakEditApplyRequested { get; set; }
+
+    /// <summary>Raised when the developer clicks the status-bar Break-Mode Reset badge to review pending edits (#607).</summary>
+    public Action? BreakEditReviewRequested { get; set; }
 
     /// <summary>Raised when the developer asks for the last rename to be put back.</summary>
     public Action<int>? RenameUndoRequested { get; set; }
@@ -392,11 +426,11 @@ internal sealed partial class EditorSurface : IDisposable
 
     /// <summary>
     /// Raised when the page asks where a symbol is declared or used:
-    /// (requestId, offset, wantsReferences, includeDeclaration, moduleName or null, workbook or
-    /// null). A named module is the one asked about, whichever is showing; unnamed, it is the
-    /// shown one.
+    /// (requestId, offset, wantsReferences, includeDeclaration, excludeReturnAssignments,
+    /// moduleName or null, workbook or null). A named module is the one asked about, whichever
+    /// is showing; unnamed, it is the shown one.
     /// </summary>
-    public Action<int, int, bool, bool, string?, string?>? NavigationRequested { get; set; }
+    public Action<int, int, bool, bool, bool, string?, string?>? NavigationRequested { get; set; }
 
     /// <summary>
     /// Raised when a lens asks how many places use a symbol: (requestId, moduleName, workbook or
@@ -971,7 +1005,8 @@ internal sealed partial class EditorSurface : IDisposable
         int requestId,
         SurfaceOutlineProcedure[] procedures,
         bool failed = false,
-        SurfaceOutlineProcedure[]? symbols = null
+        SurfaceOutlineProcedure[]? symbols = null,
+        bool fallback = false
     )
     {
         ArgumentNullException.ThrowIfNull(procedures);
@@ -983,7 +1018,7 @@ internal sealed partial class EditorSurface : IDisposable
 
         Post(
             JsonSerializer.Serialize(
-                new OutlineResultMessage("outlineResult", requestId, procedures, failed, symbols),
+                new OutlineResultMessage("outlineResult", requestId, procedures, failed, symbols, fallback),
                 EditorMessageContext.Default.OutlineResultMessage
             )
         );
@@ -1155,6 +1190,23 @@ internal sealed partial class EditorSurface : IDisposable
             JsonSerializer.Serialize(
                 new PowerQueryApplySaveMessage("powerQueryApplySave", queryName, project),
                 EditorMessageContext.Default.PowerQueryApplySaveMessage
+            )
+        );
+        return true;
+    }
+
+    /// <summary>Asks the page to format the active VBA module using Code Style rules before saving (#570).</summary>
+    public bool RequestFormatBeforeSave(string moduleName, string? project)
+    {
+        if (!_loaded)
+        {
+            return false;
+        }
+
+        Post(
+            JsonSerializer.Serialize(
+                new FormatBeforeSaveMessage("formatBeforeSave", moduleName, project),
+                EditorMessageContext.Default.FormatBeforeSaveMessage
             )
         );
         return true;
@@ -1386,11 +1438,14 @@ internal sealed partial class EditorSurface : IDisposable
     /// <summary>The page asked to search: id, query, matchCase, wholeWord, regex, scope.</summary>
     public Action<int, string, bool, bool, bool, bool, string>? SearchRequested { get; set; }
 
-    /// <summary>The page asked to replace across a scope: the search's shape plus the replacement and preserveCase flag.</summary>
-    public Action<int, string, bool, bool, bool, bool, bool, string, string>? ReplaceAllRequested { get; set; }
+    /// <summary>The page asked to replace across a scope: the search's shape plus the replacement, preserveCase flag, optional subset targets, and optional excluded targets.</summary>
+    public Action<int, string, bool, bool, bool, bool, bool, string, string, SearchReplaceTarget[]?, SearchReplaceTarget[]?>? ReplaceAllRequested { get; set; }
+
+    /// <summary>The page asked to replace one specific match in Project or All scope and refresh that module's hits (#644).</summary>
+    public Action<int, string, bool, bool, bool, bool, bool, string, string, SearchReplaceTarget>? ReplaceMatchRequested { get; set; }
 
     /// <summary>
-    /// Answers a search, echoing its id; replaced counts a replace-all's edits, and invalid
+    /// Answers a search, echoing its id; replaced counts a replace's edits, and invalid
     /// says the query was a pattern that does not parse.
     /// </summary>
     public void ShowSearchResults(
@@ -1398,7 +1453,9 @@ internal sealed partial class EditorSurface : IDisposable
         SurfaceSearchMatch[] matches,
         bool truncated,
         int replaced = 0,
-        bool invalid = false
+        bool invalid = false,
+        string? singleModule = null,
+        string? singleProject = null
     )
     {
         ArgumentNullException.ThrowIfNull(matches);
@@ -1410,7 +1467,16 @@ internal sealed partial class EditorSurface : IDisposable
 
         Post(
             JsonSerializer.Serialize(
-                new SearchResultMessage("searchResult", id, matches, truncated, replaced, invalid),
+                new SearchResultMessage(
+                    "searchResult",
+                    id,
+                    matches,
+                    truncated,
+                    replaced,
+                    invalid,
+                    singleModule,
+                    singleProject
+                ),
                 EditorMessageContext.Default.SearchResultMessage
             )
         );
@@ -1489,10 +1555,23 @@ internal sealed partial class EditorSurface : IDisposable
     /// whose module changed underneath adopts the new text as a sync - an in-place edit that
     /// keeps the model's undo stack and caret - never as a reload.
     /// </summary>
+    private string? _departedDocPendingStoredLines;
+
     public void Show(string moduleName, string? project, string text)
     {
+        var previousActiveKey = _activeKey;
         var key = DocKey(moduleName, project);
         _activeKey = key;
+
+        if (
+            previousActiveKey is not null
+                && !string.Equals(previousActiveKey, key, StringComparison.Ordinal)
+                && _docs.TryGetValue(previousActiveKey, out var departedDoc)
+        )
+        {
+            OfferStoredLines(departedDoc);
+            _departedDocPendingStoredLines = departedDoc.StoredLines is { Length: > 0 } ? previousActiveKey : null;
+        }
 
         if (!_docs.TryGetValue(key, out var doc))
         {
@@ -1500,17 +1579,28 @@ internal sealed partial class EditorSurface : IDisposable
             {
                 Module = moduleName,
                 Project = project,
-                Text = text
+                Text = text,
+                NativeBaseline = text
             };
             _docs[key] = doc;
             PostOpenDocument(doc);
             return;
         }
 
-        if (doc.Unwritten)
+        if (doc.Unwritten || doc.DeferredInBreak)
         {
+            if (doc.ClosedWhileDeferred)
+            {
+                doc.ClosedWhileDeferred = false;
+                PostOpenDocument(doc);
+            }
+
             return;
         }
+
+        doc.NativeBaseline = text;
+        doc.LastWritten = null;
+        doc.StoredLines = null;
 
         if (!string.Equals(doc.Text, text, StringComparison.Ordinal))
         {
@@ -1534,8 +1624,14 @@ internal sealed partial class EditorSurface : IDisposable
     {
         var key = DocKey(moduleName, project);
 
-        if (_docs.ContainsKey(key))
+        if (_docs.TryGetValue(key, out var existing))
         {
+            if (existing.ClosedWhileDeferred)
+            {
+                existing.ClosedWhileDeferred = false;
+                PostOpenDocument(existing);
+            }
+
             return;
         }
 
@@ -1543,7 +1639,8 @@ internal sealed partial class EditorSurface : IDisposable
         {
             Module = moduleName,
             Project = project,
-            Text = text
+            Text = text,
+            NativeBaseline = text
         };
         _docs[key] = doc;
         PostOpenDocument(doc);

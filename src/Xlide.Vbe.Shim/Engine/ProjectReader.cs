@@ -1,3 +1,4 @@
+using Xlide.Vbe.Core.Editor;
 using Xlide.Vbe.Core.Engine;
 using Xlide.Vbe.Core.Vba;
 using Xlide.Vbe.Shim.Com;
@@ -139,6 +140,7 @@ internal static class ProjectReader
     /// <summary>Reads every module of every project the editor has open.</summary>
     public static List<ProjectSnapshot> ReadAll(DispatchObject editor, int generation)
     {
+        using var activityScope = HostActivity.Enter("readProjects");
         var snapshots = new List<ProjectSnapshot>();
 
         using var projects = editor.GetObject("VBProjects");
@@ -671,7 +673,7 @@ internal static class ProjectReader
     /// different interface may hand back a different pointer for the same object. Only IUnknown
     /// is promised to be canonical.
     /// </summary>
-    private static nint ComIdentityOf(DispatchObject project)
+    internal static nint ComIdentityOf(DispatchObject project)
     {
         var pointer = project.Pointer;
 
@@ -1130,18 +1132,19 @@ internal static class ProjectReader
             return null;
         }
 
-        var kind = names.Contains("StandardWidth")
-            ? "worksheet"
-            : names.Contains("Date1904") ? "workbook" : names.Contains(ChartMarker) ? "chart" : null;
+        var kind = DocumentPropertyClassifier.Classify(names).Kind switch
+        {
+            "Worksheet" => "worksheet",
+            "Workbook" => "workbook",
+            "Chart" => "chart",
+            _ => null
+        };
         DocumentTypes[key] = kind;
         Log.Verbose(
             $"project: {moduleName} is a {kind ?? "document of no kind this can name"} ({names.Count} properties)"
         );
         return kind;
     }
-
-    /// <summary>A property only a chart sheet's object carries (measured in Excel 16.0).</summary>
-    private const string ChartMarker = "HasLegend";
 
     /// <summary>
     /// Whether a project is locked for viewing: password protected, and not unlocked this

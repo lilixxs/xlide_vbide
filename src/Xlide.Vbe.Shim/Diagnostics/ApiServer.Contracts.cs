@@ -642,6 +642,16 @@ public sealed record DebugSettingsReply(
     [property: JsonPropertyName("hiddenPaneBadges")] string[]? HiddenPaneBadges = null,
     /// <summary>Explorer folder auto-collapse mode: "keepOpen", "onEditorFollow", or "always" (#562).</summary>
     [property: JsonPropertyName("explorerFolderAutoCollapse")] string ExplorerFolderAutoCollapse = "keepOpen",
+    /// <summary>Explorer module auto-collapse mode: "always", "onEditorFollow", or "keepOpen" (#579).</summary>
+    [property: JsonPropertyName("explorerModuleAutoCollapse")] string ExplorerModuleAutoCollapse = "always",
     /// <summary>Call Stack display mode: "current" or "fullChain" (#560).</summary>
-    [property: JsonPropertyName("callStackMode")] string CallStackMode = "current"
+    [property: JsonPropertyName("callStackMode")] string CallStackMode = "current",
+    /// <summary>VBA Code Style configuration (presets, rule overrides, auto-style triggers) (#570).</summary>
+    [property: JsonPropertyName("codeStyle")] CodeStyleSettings? CodeStyle = null,
+    /// <summary>Whether the startup Code Style welcome popup has been dismissed.</summary>
+    [property: JsonPropertyName("codeStyleWelcomeDismissed")] bool CodeStyleWelcomeDismissed = false,
+    /// <summary>Whether clicking or selecting a word highlights other matching occurrences (#609).</summary>
+    [property: JsonPropertyName("highlightOccurrences")] bool HighlightOccurrences = true,
+    /// <summary>Word navigation style for Ctrl+Right / Left: "wordStart" (Windows / VBE) or "wordEnd" (VS Code) (#634).</summary>
+    [property: JsonPropertyName("wordNavigation")] string WordNavigation = "wordStart"
 );

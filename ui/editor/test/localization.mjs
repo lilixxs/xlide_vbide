@@ -36,10 +36,14 @@ const SCRIPT_PATTERNS = {
   "zh-tw": /[\u4E00-\u9FFF]/,
 };
 
+// Technical tokens that stay untranslated across every UI locale.
+// "UserForm" is intentionally omitted (#618): localized Microsoft Office VBE editions
+// translate it in UI menus and labels (for example Japanese "ユーザー フォーム",
+// Simplified Chinese "用户窗体", Traditional Chinese "使用者表單", Korean "사용자 정의 폼"),
+// so each locale pack may localize it or keep "UserForm" to match native VBE.
 const PRESERVED_TOKENS = [
   "Option Explicit",
   "Power Query",
-  "UserForm",
   "(General)",
   "(Declarations)",
   "XLIDE",
@@ -311,8 +315,14 @@ check(
     const canonicalKeys = Object.keys(canonical);
     assert.equal(
       canonicalKeys.length,
-      3464,
-      `expected 3464 canonical UI keys, got ${canonicalKeys.length}`,
+      3773,
+      `expected 3773 canonical UI keys, got ${canonicalKeys.length}`,
+    );
+    const readmeText = readFileSync(path.join(localesDir, "README.md"), "utf8");
+    const expectedCountLabel = `${canonicalKeys.length.toLocaleString("en-US")} keys`;
+    assert.ok(
+      readmeText.includes(expectedCountLabel),
+      `locales/README.md must document current UI catalog count (${expectedCountLabel})`,
     );
 
     for (const rel of [
@@ -348,8 +358,8 @@ check(
       const analyzerKeys = Object.keys(analyzerJson).sort();
       assert.equal(
         analyzerKeys.length,
-        2381,
-        `Expected 2381 keys in locales/${code}.json, got ${analyzerKeys.length}`,
+        2444,
+        `Expected 2444 keys in locales/${code}.json, got ${analyzerKeys.length}`,
       );
 
       if (!referenceAnalyzerKeys) {
@@ -385,6 +395,20 @@ check(
           );
         }
       }
+
+      // Regression guard (#582): Word.Selection.MoveRight Unit permits 1, 2, 3, 12, and 16
+      // (wdCharacter, wdWord, wdSentence, wdCell, wdItem) in order (either grouped or paired).
+      const moveRightUnit = analyzerJson["vba.phrase.hostArgumentsLimits.runsMoveRightUnit"];
+      assert.match(
+        moveRightUnit,
+        /\b1\b[\s\S]*\b3\b[\s\S]*\b12\b[\s\S]*\b16\b/,
+        `runsMoveRightUnit numeric values mismatch in locales/${code}.json: ${moveRightUnit}`,
+      );
+      assert.match(
+        moveRightUnit,
+        /\bwdCharacter\b[\s\S]*\bwdWord\b[\s\S]*\bwdSentence\b[\s\S]*\bwdCell\b[\s\S]*\bwdItem\b/,
+        `runsMoveRightUnit WdUnits constants mismatch in locales/${code}.json: ${moveRightUnit}`,
+      );
 
       // 2. UI pack (`locales/ui.<code>.json`)
       const uiPath = path.join(localesDir, `ui.${code}.json`);
@@ -501,6 +525,142 @@ check(
     assert.ok(i18n.compareLocaleStrings("alpha", "Beta") < 0);
     assert.ok(i18n.compareLocaleStringsNumeric("Row 2", "Row 10") < 0);
     i18n.resetUiMessages();
+  },
+);
+
+check(
+  "Monaco Code Action menu headers localize dynamically without mutating frozen descriptors (#606)",
+  async () => {
+    const monacoNls = await importTsSource(`export * from "./monacoNls.ts";\n`, {
+      resolveDir: path.join(editorRoot, "src"),
+    });
+    const ruleLabel = await importTsSource(`export * from "./rulelabel.ts";\n`, {
+      resolveDir: path.join(editorRoot, "src"),
+    });
+
+    const frozenQuickFix = Object.freeze({ title: "Quick Fix", kind: "quickfix" });
+    const frozenMore = Object.freeze({ title: "More Actions...", kind: "" });
+    const items = [
+      { kind: "header", group: frozenQuickFix },
+      { kind: "action", label: "Fix item", group: frozenQuickFix },
+      { kind: "header", group: Object.freeze({ title: "Extract" }) },
+      { kind: "header", group: Object.freeze({ title: "Inline" }) },
+      { kind: "header", group: Object.freeze({ title: "Rewrite" }) },
+      { kind: "header", group: Object.freeze({ title: "Move" }) },
+      { kind: "header", group: Object.freeze({ title: "Surround With" }) },
+      { kind: "header", group: Object.freeze({ title: "Source Action" }) },
+      { kind: "header", group: frozenMore },
+    ];
+
+    const jaJson = JSON.parse(readFileSync(path.join(localesDir, "ui.ja.json"), "utf8"));
+    i18n.setUiMessages(jaJson, "ja");
+    monacoNls.setMonacoNlsTranslator((key, params) => i18n.uiT(key, params));
+
+    const jaItems = monacoNls.localizeActionWidgetItems(items);
+    assert.equal(jaItems[0].group.title, "クイック修正");
+    assert.equal(jaItems[1].group.title, "クイック修正");
+    assert.equal(jaItems[1].label, "Fix item");
+    assert.equal(jaItems[2].group.title, jaJson["ui.vbide.monaco.extract"]);
+    assert.equal(jaItems[3].group.title, jaJson["ui.vbide.monaco.inline"]);
+    assert.equal(jaItems[4].group.title, jaJson["ui.vbide.monaco.rewrite"]);
+    assert.equal(jaItems[5].group.title, jaJson["ui.vbide.monaco.move"]);
+    assert.equal(jaItems[6].group.title, jaJson["ui.vbide.monaco.surroundWith"]);
+    assert.equal(jaItems[7].group.title, jaJson["ui.vbide.monaco.sourceAction"]);
+    assert.equal(jaItems[8].group.title, jaJson["ui.vbide.monaco.moreActions"]);
+    // Frozen original descriptors remain untouched so subsequent language switches re-translate cleanly.
+    assert.equal(frozenQuickFix.title, "Quick Fix");
+    assert.equal(frozenMore.title, "More Actions...");
+
+    const deJson = JSON.parse(readFileSync(path.join(localesDir, "ui.de.json"), "utf8"));
+    i18n.setUiMessages(deJson, "de");
+    const deItems = monacoNls.localizeActionWidgetItems(items);
+    assert.equal(deItems[0].group.title, deJson["ui.vbide.monaco.quickFix"]);
+    assert.equal(deItems[8].group.title, deJson["ui.vbide.monaco.moreActions"]);
+
+    i18n.resetUiMessages();
+    const enItems = monacoNls.localizeActionWidgetItems(items);
+    assert.equal(enItems[0].group.title, "Quick Fix");
+    monacoNls.setMonacoNlsTranslator(null);
+
+    // formatDiagnosticRuleLabel matches upstream `<localized title> (<code>)` format (#606).
+    const jaAnalyzer = JSON.parse(readFileSync(path.join(localesDir, "ja.json"), "utf8"));
+    assert.equal(
+      ruleLabel.formatDiagnosticRuleLabel(
+        "unused-variable",
+        jaAnalyzer["rule.unused-variable.title"],
+      ),
+      "使用されていない変数または定数 (unused-variable)",
+    );
+    assert.equal(
+      ruleLabel.formatDiagnosticRuleLabel("unused-variable", "Unused variable or constant"),
+      "Unused variable or constant (unused-variable)",
+    );
+    assert.equal(ruleLabel.formatDiagnosticRuleLabel("unused-variable", ""), "unused-variable");
+    assert.equal(
+      ruleLabel.formatDiagnosticRuleLabel("unused-variable", undefined),
+      "unused-variable",
+    );
+    assert.equal(
+      ruleLabel.formatDiagnosticRuleLabel("unused-variable", "UNUSED-VARIABLE"),
+      "unused-variable",
+    );
+  },
+);
+
+check(
+  "UI locales may localize UserForm to match native VBE terminology without tripping PRESERVED_TOKENS (#618)",
+  () => {
+    assert.equal(PRESERVED_TOKENS.includes("UserForm"), false);
+
+    const expectedLocalizedKinds = {
+      ar: "نموذج مستخدم",
+      arz: "نموذج مستخدم",
+      bn: "ইউজারফর্ম",
+      he: "טופס משתמש",
+      hi: "यूज़रफ़ॉर्म",
+      id: "Formulir Pengguna",
+      ja: "ユーザー フォーム",
+      ko: "사용자 정의 폼",
+      mr: "युजरफॉर्म",
+      sw: "Fomu ya Mtumiaji",
+      te: "యూజర్ ఫారమ్",
+      ur: "یوزر فارم",
+      vi: "Biểu mẫu người dùng",
+      "zh-cn": "用户窗体",
+      "zh-tw": "使用者表單",
+    };
+
+    for (const [code, expected] of Object.entries(expectedLocalizedKinds)) {
+      const uiJson = JSON.parse(readFileSync(path.join(localesDir, `ui.${code}.json`), "utf8"));
+      assert.equal(
+        uiJson["ui.vbide.props.kind.userform"],
+        expected,
+        `Expected localized UserForm kind in ui.${code}.json`,
+      );
+      assert.equal(
+        uiJson["ui.vbide.explorer.newUserForm"].includes("UserForm"),
+        false,
+        `Expected localized newUserForm label in ui.${code}.json`,
+      );
+    }
+
+    const jaJson = JSON.parse(readFileSync(path.join(localesDir, "ui.ja.json"), "utf8"));
+    assert.equal(jaJson["ui.vbide.explorer.kind.userform"], "ユーザー フォーム");
+    assert.equal(jaJson["ui.vbide.explorer.newUserForm"], "新しいユーザー フォーム");
+    assert.equal(jaJson["ui.vbide.action.runSubUserForm"], "Sub/ユーザー フォームの実行");
+    assert.equal(jaJson["ui.vbide.native.filter.vbaUserForm"], "VBA ユーザー フォーム");
+    assert.equal(jaJson["ui.vbide.explorer.kind.module"], "標準モジュール");
+    assert.equal(jaJson["ui.vbide.explorer.newModule"], "新しい標準モジュール");
+    assert.equal(jaJson["ui.vbide.codestyle.opt.blankLines"], "空白行");
+    assert.equal(jaJson["ui.vbide.pq.load.connectionOnly"], "接続の作成のみ");
+    assert.equal(jaJson["ui.vbide.pq.preview.evaluateLive"], "クエリを直接評価");
+    assert.equal(jaJson["ui.vbide.designer.hideDocument"], "ユーザー フォームの XML を非表示");
+
+    // Locales whose native VBE keeps UserForm continue passing unchanged.
+    for (const code of ["de", "es", "fr", "it", "pt-br", "ru"]) {
+      const uiJson = JSON.parse(readFileSync(path.join(localesDir, `ui.${code}.json`), "utf8"));
+      assert.equal(uiJson["ui.vbide.props.kind.userform"], "UserForm");
+    }
   },
 );
 

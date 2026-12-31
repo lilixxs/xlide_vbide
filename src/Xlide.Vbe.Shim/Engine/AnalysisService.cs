@@ -301,10 +301,16 @@ internal sealed partial class AnalysisService : IAsyncDisposable
 
     /// <summary>True once at least one full project-read pass has completed.</summary>
     private int _hasCompletedPass;
+    private int _abandonedInitialPasses;
     private int _engineState = (int)AnalysisEngineState.Starting;
+    private volatile string? _lastStartFailureDetail;
+    private volatile string? _lastPublishedFailureDetail;
 
     /// <summary>Current engine lifecycle status for surface status banners and Problems (#567).</summary>
     public AnalysisEngineState EngineState => (AnalysisEngineState)Volatile.Read(ref _engineState);
+
+    /// <summary>Most recent startup failure summary when the engine could not start (#576).</summary>
+    public string? LastStartFailureDetail => _lastStartFailureDetail;
 
     /// <summary>Whether at least one full analysis pass has read and processed the open projects.</summary>
     public bool HasCompletedPass => Volatile.Read(ref _hasCompletedPass) != 0;
@@ -314,24 +320,29 @@ internal sealed partial class AnalysisService : IAsyncDisposable
 
     private void SetEngineState(AnalysisEngineState next)
     {
-        if ((AnalysisEngineState)Interlocked.Exchange(ref _engineState, (int)next) != next)
+        var previous = (AnalysisEngineState)Interlocked.Exchange(ref _engineState, (int)next);
+        var publishedDetail = next == AnalysisEngineState.Unavailable ? _lastStartFailureDetail : null;
+        var previousDetail = Interlocked.Exchange(ref _lastPublishedFailureDetail, publishedDetail);
+
+        if (previous != next || !string.Equals(previousDetail, publishedDetail, StringComparison.Ordinal))
         {
             EngineStateChanged?.Invoke(next);
         }
     }
 
     /// <summary>
-    /// Raised the first time a pass is wanted and the engine cannot serve it. The session turns it
-    /// into something the developer can see; this class has no surface of its own.
+    /// Raised the first time analysis stops after previously running (with the last failure detail,
+    /// when known). The session turns it into something the developer can see; this class has no
+    /// surface of its own.
     /// </summary>
-    public Action? EngineStopped { get; set; }
+    public Action<string?>? EngineStopped { get; set; }
 
     /// <summary>
     /// Raised when initial engine startup fails (missing executable, antivirus block, or timeout)
     /// so the session can clear "Starting analysis..." and tell the developer instead of silently
-    /// leaving Problems, CodeLens, and References empty (#567).
+    /// leaving Problems, CodeLens, and References empty (#567, #576).
     /// </summary>
-    public Action? EngineStartFailed { get; set; }
+    public Action<string?>? EngineStartFailed { get; set; }
 
     /// <summary>
     /// Raised when the engine finishes coming up. The session uses it to take away the notice it
@@ -525,6 +536,13 @@ internal sealed partial class AnalysisService : IAsyncDisposable
     /// </summary>
     public Func<Action, bool>? HostMarshal { get; set; }
 
+    /// <summary>
+    /// Optional host-thread overlay returning pending/deferred Break Mode surface text for
+    /// <c>(moduleName, projectDisplay)</c> so full re-analysis passes never clobber unwritten
+    /// break-mode edits in the analyzer engine (#607).
+    /// </summary>
+    public Func<string, string?, string?>? DeferredSourceOverlay { get; set; }
+
     /// <summary>Raised when a module has been analysed.</summary>
     public event Action<IReadOnlyList<Finding>>? FindingsReady;
 
@@ -601,17 +619,21 @@ internal sealed partial class AnalysisService : IAsyncDisposable
                 try
                 {
                     EngineClient? started;
+                    EngineStartFailure? startFailure = null;
                     Task? catchupLocale = null;
                     var catchupTarget = "en";
 
                     try
                     {
-                        started = await EngineClient
-                            .StartAsync(enginePath, _stoppingToken)
+                        var startResult = await EngineClient
+                            .StartWithDiagnosticsAsync(enginePath, _stoppingToken)
                             .ConfigureAwait(false);
+                        started = startResult.Client;
+                        startFailure = startResult.Failure;
 
                         if (started is not null)
                         {
+                            _lastStartFailureDetail = null;
                             // Apply the configured locale BEFORE publishing `started` to `_engine`, so no
                             // concurrent caller on either lane can observe a newly started engine in English
                             // ahead of `workspace/setLocale`.
@@ -685,10 +707,16 @@ internal sealed partial class AnalysisService : IAsyncDisposable
 
                     if (started is null)
                     {
+                        if (_stoppingToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
+                        _lastStartFailureDetail = startFailure?.Detail;
                         Volatile.Write(ref _lastStartFailureAt, Environment.TickCount64);
                         SetEngineState(AnalysisEngineState.Unavailable);
 
-                        if (restarting)
+                        if (_engineHasBeenUp)
                         {
                             NotifyEngineStopped();
                         }
@@ -729,6 +757,17 @@ internal sealed partial class AnalysisService : IAsyncDisposable
 
                     EngineReady?.Invoke();
 
+                    // Watch for idle process death now that _engineRestarting has settled and
+                    // _engineHasBeenUp is recorded, then immediately verify the process did not exit
+                    // in the gap between connecting and attaching the watcher (#576).
+                    started.UnexpectedExit = detail => OnEngineUnexpectedExit(started, detail);
+
+                    if (!started.IsRunning)
+                    {
+                        OnEngineUnexpectedExit(started, started.LastFailureDetail);
+                        return;
+                    }
+
                     // Through the gate, but NOT through Reanalyse: that returns early unless the
                     // client already reports itself running, and the first pass is the one pass
                     // nothing else will provoke if it is skipped. The editor would sit unsquiggled
@@ -745,10 +784,11 @@ internal sealed partial class AnalysisService : IAsyncDisposable
                 catch (Exception ex)
                 {
                     Log.Error("engine: start-up failed", ex);
+                    _lastStartFailureDetail = EngineStartFailure.FromException(ex).Detail;
                     Volatile.Write(ref _lastStartFailureAt, Environment.TickCount64);
                     SetEngineState(AnalysisEngineState.Unavailable);
 
-                    if (restarting)
+                    if (_engineHasBeenUp)
                     {
                         NotifyEngineStopped();
                     }
@@ -791,6 +831,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
             Volatile.Write(ref _engineRestarts, 0);
             Volatile.Write(ref _reportedEngineDown, 0);
             Volatile.Write(ref _initialAutoRetries, 0);
+            Volatile.Write(ref _abandonedInitialPasses, 0);
 
             var dead = Interlocked.Exchange(ref _engine, null);
             _seeded.Clear();
@@ -798,7 +839,12 @@ internal sealed partial class AnalysisService : IAsyncDisposable
             _openProjects.Clear();
             _colouring.Clear();
             _liveVersions.Clear();
-            EngineRestarting?.Invoke();
+            SetEngineState(AnalysisEngineState.Restarting);
+
+            if (_engineHasBeenUp)
+            {
+                EngineRestarting?.Invoke();
+            }
 
             _ = Task.Run(async () =>
             {
@@ -882,12 +928,14 @@ internal sealed partial class AnalysisService : IAsyncDisposable
             // timer would not have fired at all.
             if (_engineHasBeenUp)
             {
+                _lastStartFailureDetail ??= _engine?.LastFailureDetail;
                 SetEngineState(AnalysisEngineState.Unavailable);
                 NotifyEngineStopped();
             }
 
             else
             {
+                _lastStartFailureDetail ??= _engine?.LastFailureDetail;
                 SetEngineState(AnalysisEngineState.Unavailable);
                 NotifyEngineStartFailed();
             }
@@ -899,6 +947,59 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         // never lost: whoever holds the gate re-reads this before letting go.
         Interlocked.Exchange(ref _passWanted, 1);
         _ = Task.Run(RunPassesAsync);
+    }
+
+    /// <summary>
+    /// Returns the running engine for an interactive language-feature query, or null when it is
+    /// unavailable. If the engine was previously running and died while idle, triggers immediate
+    /// status transition and bounded auto-restart so References and Definitions never silently
+    /// pretend no matches exist (#576).
+    /// </summary>
+    private EngineClient? RequireRunningEngine()
+    {
+        var engine = _engine;
+
+        if (engine is { IsRunning: true })
+        {
+            return engine;
+        }
+
+        if (engine is not null && _engineHasBeenUp && !_stoppingToken.IsCancellationRequested)
+        {
+            OnEngineUnexpectedExit(engine, engine.LastFailureDetail);
+        }
+
+        return null;
+    }
+
+    private void OnEngineUnexpectedExit(EngineClient exited, string? detail)
+    {
+        if (_stoppingToken.IsCancellationRequested || !ReferenceEquals(_engine, exited))
+        {
+            return;
+        }
+
+        var resolvedDetail = detail is { Length: > 0 } ? detail : exited.LastFailureDetail;
+
+        if (resolvedDetail is { Length: > 0 })
+        {
+            _lastStartFailureDetail = resolvedDetail;
+        }
+
+        Log.Warn(
+            $"engine: process exited unexpectedly{(resolvedDetail is { Length: > 0 } ? $" ({resolvedDetail})" : string.Empty)}"
+        );
+
+        if (TryRestartEngine())
+        {
+            return;
+        }
+
+        if (!_stoppingToken.IsCancellationRequested)
+        {
+            SetEngineState(AnalysisEngineState.Unavailable);
+            NotifyEngineStopped();
+        }
     }
 
     /// <summary>How many times one session starts an engine that has died.</summary>
@@ -962,7 +1063,6 @@ internal sealed partial class AnalysisService : IAsyncDisposable
 
             Interlocked.Increment(ref _initialAutoRetries);
             Log.Warn("engine: initial start did not connect; retrying once");
-            EngineRestarting?.Invoke();
             Start(restarting: true);
             return true;
         }
@@ -995,6 +1095,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
         _openProjects.Clear();
         _colouring.Clear();
         _liveVersions.Clear();
+        SetEngineState(AnalysisEngineState.Restarting);
         EngineRestarting?.Invoke();
 
         _ = Task.Run(async () =>
@@ -1099,6 +1200,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
                 {
                     if (!TryRestartEngine())
                     {
+                        _lastStartFailureDetail ??= _engine?.LastFailureDetail;
                         SetEngineState(AnalysisEngineState.Unavailable);
                         NotifyEngineStopped();
                     }
@@ -1131,7 +1233,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
     {
         if (_engineHasBeenUp && Interlocked.Exchange(ref _reportedEngineDown, 1) == 0)
         {
-            EngineStopped?.Invoke();
+            EngineStopped?.Invoke(_lastStartFailureDetail);
         }
     }
 
@@ -1139,7 +1241,7 @@ internal sealed partial class AnalysisService : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _reportedEngineDown, 1) == 0)
         {
-            EngineStartFailed?.Invoke();
+            EngineStartFailed?.Invoke(_lastStartFailureDetail);
         }
     }
 

@@ -307,7 +307,8 @@ public sealed record DebugLocalsReply(
 /// <summary>The Watch ghost's feed as data.</summary>
 public sealed record DebugWatchesReply(
     [property: JsonPropertyName("stopped")] bool Stopped,
-    [property: JsonPropertyName("rows")] Editor.SurfaceWatchRow[] Rows
+    [property: JsonPropertyName("rows")] Editor.SurfaceWatchRow[] Rows,
+    [property: JsonPropertyName("context")] string? Context = null
 );
 
 /// <summary>One analyzer finding, as GET problems lists them.</summary>
@@ -671,6 +672,9 @@ public sealed record DebugAgentExamplesReply(
 [JsonSerializable(typeof(DebugProjectReply))]
 [JsonSerializable(typeof(DebugReferenceAddedReply))]
 [JsonSerializable(typeof(DebugSettingsReply))]
+[JsonSerializable(typeof(CodeStyleSettings))]
+[JsonSerializable(typeof(CodeStyleRuleOverride))]
+[JsonSerializable(typeof(CodeStyleAutoStyleSettings))]
 [JsonSerializable(typeof(Xlide.Vbe.Shim.Updates.UpdateStateReply))]
 [JsonSerializable(typeof(DebugEngineSourceReply))]
 [JsonSerializable(typeof(DebugNativeReply))]

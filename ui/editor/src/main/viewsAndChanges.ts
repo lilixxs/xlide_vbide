@@ -11,6 +11,7 @@ import {
   type DocumentId,
 } from "../documents.js";
 import { addZoomActions } from "../editorzoom.js";
+import { syncHighlightOccurrences } from "../highlightOccurrences.js";
 import { localizeHostMessage } from "../hostmessagei18n.js";
 import { uiT } from "../i18n.js";
 import type { EditorSettings } from "../settings.js";
@@ -50,6 +51,7 @@ export interface ViewsAndChangesDeps {
 export interface ViewsAndChangesController {
   designerViews: Map<string, DesignerView>;
   historyViews: Map<string, HistoryView>;
+  renameProjectViews(oldProject: string, newProject: string): void;
   designerViewFor(id: DocumentId): DesignerView;
   designerViewByModule(module: string, project: string | null): DesignerView | null;
   historyViewFor(id: DocumentId): HistoryView;
@@ -148,6 +150,9 @@ export function createViewsAndChanges(deps: ViewsAndChangesDeps): ViewsAndChange
           bridge.designerEventStub(id.module, id.project ?? null, control);
         },
         selection: (control) => bridge.designerSelection(id.module, id.project ?? null, control),
+        showDraftProperties: (component, kind, properties) => {
+          getShell()?.setProperties(component, kind, properties);
+        },
         zorder: (control, front) =>
           bridge.designerZOrder(id.module, id.project ?? null, control, front),
         viewCode: () => bridge.activateModule(id.module, id.project ?? undefined),
@@ -309,6 +314,9 @@ export function createViewsAndChanges(deps: ViewsAndChangesDeps): ViewsAndChange
   const updateHistoryEditorOptions = (options: monaco.editor.IEditorOptions): void => {
     for (const view of historyViews.values()) {
       view.editor.updateOptions(options);
+      if (typeof options.selectionHighlight === "boolean") {
+        syncHighlightOccurrences(view.editor, options.selectionHighlight);
+      }
     }
   };
 
@@ -597,9 +605,35 @@ export function createViewsAndChanges(deps: ViewsAndChangesDeps): ViewsAndChange
     return { added, removed };
   };
 
+  const renameProjectViews = (oldProject: string, newProject: string): void => {
+    const oldLow = oldProject.trim().toLowerCase();
+    const nextTrimmed = newProject.trim();
+    if (!oldLow || !nextTrimmed || oldLow === nextTrimmed.toLowerCase()) {
+      return;
+    }
+    for (const [key, view] of [...designerViews]) {
+      if ((view.id.project ?? "").toLowerCase() === oldLow) {
+        designerViews.delete(key);
+        view.id.project = nextTrimmed;
+        view.root.dataset.project = nextTrimmed;
+        designerViews.set(docKeyOf(view.id.module, nextTrimmed, view.id.face), view);
+      }
+    }
+    const prefix = `${oldLow}\0`;
+    const nextPrefix = `${nextTrimmed.toLowerCase()}\0`;
+    for (const [key, view] of [...historyViews]) {
+      if (key.startsWith(prefix)) {
+        historyViews.delete(key);
+        view.root.dataset.project = nextTrimmed;
+        historyViews.set(`${nextPrefix}${key.slice(prefix.length)}`, view);
+      }
+    }
+  };
+
   return {
     designerViews,
     historyViews,
+    renameProjectViews,
     designerViewFor: (id) => {
       if (!isDesignFace(id)) {
         throw new Error(`Expected design face for ${id.module}`);

@@ -37,6 +37,12 @@ declare module "monaco-editor/platform/contextkey/common/contextkey.js" {
   };
 }
 
+declare module "monaco-editor/platform/commands/common/commands.js" {
+  export const CommandsRegistry: {
+    getCommand(id: string): unknown;
+  };
+}
+
 // The editor's registered actions, each of which every editor copies its precondition from when
 // it is made. Its palette lists only the actions whose precondition holds.
 declare module "monaco-editor/editor/browser/editorExtensions.js" {
@@ -55,4 +61,15 @@ declare module "monaco-editor/platform/quickinput/browser/tree/quickTree.js" {
   export const QuickTree: {
     DEFAULT_ARIA_LABEL: string;
   };
+}
+
+declare module "monaco-editor/platform/actionWidget/browser/actionWidget.js" {
+  export class ActionWidgetService {
+    show(
+      user: string,
+      supportsPreview: boolean,
+      items: readonly unknown[],
+      ...rest: unknown[]
+    ): void;
+  }
 }

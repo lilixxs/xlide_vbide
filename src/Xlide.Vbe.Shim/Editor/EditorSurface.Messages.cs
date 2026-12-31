@@ -68,7 +68,10 @@ internal sealed partial class EditorSurface : IDisposable
                 // page already has is adopted idempotently.
                 foreach (var doc in _docs.Values.ToArray())
                 {
-                    PostOpenDocument(doc);
+                    if (!doc.ClosedWhileDeferred)
+                    {
+                        PostOpenDocument(doc);
+                    }
                 }
 
                 Flush();
@@ -97,7 +100,25 @@ internal sealed partial class EditorSurface : IDisposable
                     if (_heldForLineLeave is { } held && (_activeKey != held.DocKey || caretLine != held.CaretLine))
                     {
                         _heldForLineLeave = null;
-                        _overlay?.StartWriteTimer(1);
+
+                        if (DefersWriteInBreakMode?.Invoke() == true)
+                        {
+                            if (_docs.TryGetValue(held.DocKey, out var heldDoc) && heldDoc.Unwritten)
+                            {
+                                var wasDeferred = heldDoc.DeferredInBreak;
+                                heldDoc.DeferredInBreak = true;
+
+                                if (!wasDeferred)
+                                {
+                                    DeferredEditStateChanged?.Invoke();
+                                }
+                            }
+                        }
+
+                        else
+                        {
+                            _overlay?.StartWriteTimer(1);
+                        }
                     }
 
                     var leftLine = caretLine != CaretLine;
@@ -156,7 +177,12 @@ internal sealed partial class EditorSurface : IDisposable
                         resentDoc.Mirrored = true;
                         LiveTextPushed?.Invoke(resentDoc.Module, resentDoc.Project, pageText, null, null);
 
-                        if (!resentDoc.WriteRefused)
+                        if (DefersWriteInBreakMode?.Invoke() == true || resentDoc.DeferredInBreak)
+                        {
+                            UpdateDeferredBreakState(resentDoc, pageText);
+                        }
+
+                        else
                         {
                             resentDoc.Unwritten = true;
                             _overlay?.StartWriteTimer(WriteDelayMilliseconds);
@@ -333,14 +359,6 @@ internal sealed partial class EditorSurface : IDisposable
                     return;
                 }
 
-                // Held, not written. Writing a module replaces its changed lines,
-                // which resets the project, so doing it per keystroke would reset
-                // the project on every keystroke. The edit is written once the
-                // developer stops typing, and immediately before anything that has
-                // to see it.
-                editedDoc.Text = updated;
-                editedDoc.Unwritten = true;
-
                 // A change the page has named the source of is not typing, whatever
                 // its shape. Formatting a module whose lines are already right except
                 // one produces a one-line change with no newline in it, which is
@@ -348,26 +366,69 @@ internal sealed partial class EditorSurface : IDisposable
                 // hold and took the squiggle off that line until the caret was moved
                 // away (2026-08-07). The page marks its formatter's edits because the
                 // editor's change event carries no source of its own.
-                var typedByHand = root.GetOptionalString("source") is null;
+                var source = root.GetOptionalString("source");
+                var adoptedFromVbe = string.Equals(source, "adopt", StringComparison.Ordinal)
+                    && !editedDoc.Unwritten
+                    && !editedDoc.DeferredInBreak
+                    && IsCleanAgainstLastCommit(editedDoc, updated);
+
+                // Held, not written. Writing a module replaces its changed lines,
+                // which resets the project, so doing it per keystroke would reset
+                // the project on every keystroke. The edit is written once the
+                // developer stops typing, and immediately before anything that has
+                // to see it. VBE-adopted line spacing rewrites already match the
+                // committed CodeModule, so they update the shadow and analyzer mirror
+                // without marking the document unwritten or re-dirtying a saved workbook (#658).
+                var previousText = editedDoc.Text;
+                editedDoc.Text = updated;
+
+                var typedByHand = source is null;
                 var typedLine = typedByHand ? SingleLineTypedIn(changeSet) : null;
 
-                // A DOCUMENT UNDER AUTOSAVE IS WRITTEN WHEN THE LINE IS LEFT, as the
-                // native editor commits a line, not at every pause in typing. Each
-                // write dirties the document and the host saves it on its own thread,
-                // to the cloud: a hitch of about a second per pause, and the
-                // completion asked for meanwhile waits behind it (#94). Only typing
-                // on one line waits; a paste, a format or a fix writes as before.
-                if (
-                    typedLine is { } heldLine && CommitsOnLineLeave?.Invoke(editedDoc.Module, editedDoc.Project) == true
-                )
+                if (adoptedFromVbe)
                 {
-                    _heldForLineLeave = (DocKey(editedDoc.Module, editedDoc.Project), heldLine);
+                    AdoptedTextSynced?.Invoke(editedDoc.Module, editedDoc.Project, previousText, updated);
                 }
 
                 else
                 {
-                    _heldForLineLeave = null;
-                    _overlay?.StartWriteTimer(WriteDelayMilliseconds);
+                    editedDoc.Unwritten = true;
+
+                    // Defer native CodeModule writeback while VBA is paused in Break Mode (#607).
+                    // Typing, formatting, undo/redo, and tab switches stay completely uninterrupted;
+                    // edits flush at Run/Step/Compile/Save (via Edit-and-Continue or Reset) or on Reset.
+                    if (DefersWriteInBreakMode?.Invoke() == true)
+                    {
+                        _heldForLineLeave = null;
+                        UpdateDeferredBreakState(editedDoc, updated);
+
+                        if (!_docs.Values.Any(other => other.Unwritten && !other.DeferredInBreak))
+                        {
+                            _overlay?.StopWriteTimer();
+                        }
+                    }
+
+                    // A DOCUMENT UNDER AUTOSAVE IS WRITTEN WHEN THE LINE IS LEFT, as the
+                    // native editor commits a line, not at every pause in typing. Each
+                    // write dirties the document and the host saves it on its own thread,
+                    // to the cloud: a hitch of about a second per pause, and the
+                    // completion asked for meanwhile waits behind it (#94). Only typing
+                    // on one line waits; a paste, a format or a fix writes as before.
+                    else if (
+                        typedLine is { } heldLine && CommitsOnLineLeave?.Invoke(editedDoc.Module, editedDoc.Project)
+                        == true
+                    )
+                    {
+                        editedDoc.DeferredInBreak = false;
+                        _heldForLineLeave = (DocKey(editedDoc.Module, editedDoc.Project), heldLine);
+                    }
+
+                    else
+                    {
+                        editedDoc.DeferredInBreak = false;
+                        _heldForLineLeave = null;
+                        _overlay?.StartWriteTimer(WriteDelayMilliseconds);
+                    }
                 }
 
                 // THE BREAKPOINT RECORD DOES NOT FOLLOW THE TYPING. It used to shift
@@ -525,9 +586,10 @@ internal sealed partial class EditorSurface : IDisposable
 
         var line = message.GetOptionalInt32("line") ?? 1;
         var column = message.GetOptionalInt32("column") ?? 1;
+        var endColumn = message.GetOptionalInt32("endColumn");
         var project = message.GetOptionalString("project");
 
-        NavigateRequested?.Invoke(component, line, column, project);
+        NavigateRequested?.Invoke(component, line, column, project, endColumn);
     }
 
     /// <summary>

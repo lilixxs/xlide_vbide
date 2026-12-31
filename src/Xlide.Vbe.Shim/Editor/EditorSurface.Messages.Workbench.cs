@@ -29,19 +29,39 @@ internal sealed partial class EditorSurface : IDisposable
 
             case "uiStateChanged":
                 if (
-                    root.GetOptionalString("key") is "paneLayout"
-                        or "sourceControl"
-                        or "editorGroups"
-                        or "snippets"
-                        or "referencesDialog"
-                        && root.GetOptionalString("value") is { Length: <= 65536 } jsonState
+                    root.GetOptionalString("key") is { } uiStateKey
+                    && root.GetOptionalString("value") is { Length: <= 65536 } jsonState
                 )
                 {
-                    using var checkedState = JsonDocument.Parse(jsonState);
-
-                    if (checkedState.RootElement.ValueKind == JsonValueKind.Object)
+                    var expectedKind = uiStateKey switch
                     {
-                        UiStateChangeRequested?.Invoke(root.GetOptionalString("key")!, jsonState);
+                        "paneLayout"
+                            or "sourceControl"
+                            or "editorGroups"
+                            or "snippets"
+                            or "referencesDialog"
+                            or "breakpoints" => "object",
+                        "debugInlineValues" => "boolean",
+                        "profilerTimeout" => "number",
+                        _ => null
+                    };
+
+                    if (expectedKind is not null)
+                    {
+                        using var checkedState = JsonDocument.Parse(jsonState);
+                        var kind = checkedState.RootElement.ValueKind;
+                        var valid = expectedKind switch
+                        {
+                            "object" => kind == JsonValueKind.Object,
+                            "boolean" => kind is JsonValueKind.True or JsonValueKind.False,
+                            "number" => kind == JsonValueKind.Number,
+                            _ => false
+                        };
+
+                        if (valid)
+                        {
+                            UiStateChangeRequested?.Invoke(uiStateKey, jsonState);
+                        }
                     }
                 }
 
@@ -90,6 +110,18 @@ internal sealed partial class EditorSurface : IDisposable
                     SetLocalValueRequested?.Invoke(localEditId, localExpr, localVal);
                 }
 
+                return true;
+
+            case "confirmBreakEditApply":
+                BreakEditApplyRequested?.Invoke(
+                    root.GetOptionalString("followUp"),
+                    root.GetOptionalString("closeModule"),
+                    root.GetOptionalString("closeProject")
+                );
+                return true;
+
+            case "reviewBreakEdit":
+                BreakEditReviewRequested?.Invoke();
                 return true;
 
             case "openExternal":
@@ -599,6 +631,56 @@ internal sealed partial class EditorSurface : IDisposable
             }
         }
 
+        var codeStyle = held.CodeStyle;
+        var hasExplicitCodeStyle = false;
+
+        if (root.TryGetProperty("codeStyle", out var codeStyleValue))
+        {
+            if (codeStyleValue.ValueKind == JsonValueKind.Null)
+            {
+                codeStyle = null;
+                hasExplicitCodeStyle = true;
+            }
+
+            else if (codeStyleValue.ValueKind == JsonValueKind.Object)
+            {
+                try
+                {
+                    codeStyle = JsonSerializer.Deserialize(
+                        codeStyleValue.GetRawText(),
+                        ProductSettingsContext.Default.CodeStyleSettings
+                    );
+                    hasExplicitCodeStyle = true;
+                }
+
+                catch (JsonException)
+                {
+                    codeStyle = held.CodeStyle;
+                }
+            }
+        }
+
+        var explicitIndent = root.GetOptionalInt32("formatIndentSize");
+        var formatIndentSize = explicitIndent
+            ?? (hasExplicitCodeStyle && codeStyle is not null
+                ? Math.Clamp(codeStyle.IndentWidth, 1, 8)
+                : held.FormatIndentSize);
+
+        if (!hasExplicitCodeStyle && explicitIndent.HasValue && codeStyle is not null)
+        {
+            codeStyle = codeStyle with { IndentWidth = Math.Clamp(explicitIndent.Value, 1, 16) };
+        }
+
+        var explicitAutoAlign = root.GetOptionalBoolean("autoAlignAsKeywords");
+
+        if (!hasExplicitCodeStyle && explicitAutoAlign.HasValue && codeStyle is not null)
+        {
+            codeStyle = ProductSettings.ApplyLegacyAutoAlign(codeStyle, formatIndentSize, explicitAutoAlign.Value);
+        }
+
+        var autoAlignAsKeywords = explicitAutoAlign
+            ?? (hasExplicitCodeStyle ? ProductSettings.IsLegacyAutoAlignActive(codeStyle) : held.AutoAlignAsKeywords);
+
         // FROM THE HELD RECORD, not from a fresh one. `new ProductSettings { ... }`
         // names eight fields and zeroes the rest, so a page settings change silently
         // wiped everything the dialog does not carry - the developer's api.enabled
@@ -614,7 +696,8 @@ internal sealed partial class EditorSurface : IDisposable
                 MirrorCommentSpacing = root.GetOptionalBoolean("mirrorCommentSpacing") ?? held.MirrorCommentSpacing,
                 InsertOptionExplicit = root.GetOptionalBoolean("insertOptionExplicit") ?? held.InsertOptionExplicit,
                 TreeFollowsEditor = root.GetOptionalBoolean("treeFollowsEditor") ?? held.TreeFollowsEditor,
-                FormatIndentSize = root.GetOptionalInt32("formatIndentSize") ?? held.FormatIndentSize,
+                FormatIndentSize = formatIndentSize,
+                CodeStyle = codeStyle,
                 SyncEngine = root.GetOptionalString("syncEngine") ?? held.SyncEngine,
                 DesignerSnap = root.GetOptionalString("designerSnap") ?? held.DesignerSnap,
                 DesignerGridSize = root.GetOptionalInt32("designerGridSize") ?? held.DesignerGridSize,
@@ -631,14 +714,18 @@ internal sealed partial class EditorSurface : IDisposable
                 UiFontSize = root.GetOptionalInt32("uiFontSize") ?? held.UiFontSize,
                 ToolPaneFontSize = root.GetOptionalInt32("toolPaneFontSize") ?? held.ToolPaneFontSize,
                 Minimap = root.GetOptionalBoolean("minimap") ?? held.Minimap,
+                HighlightOccurrences = root.GetOptionalBoolean("highlightOccurrences") ?? held.HighlightOccurrences,
                 IgnoredProjects = ignoredProjects,
                 OutlineAutoExpand = root.GetOptionalBoolean("outlineAutoExpand") ?? held.OutlineAutoExpand,
                 Language = root.GetOptionalString("language") ?? held.Language,
                 LanguageWelcomeDismissed = root.GetOptionalBoolean("languageWelcomeDismissed")
                     ?? held.LanguageWelcomeDismissed,
+                CodeStyleWelcomeDismissed = root.GetOptionalBoolean("codeStyleWelcomeDismissed")
+                    ?? held.CodeStyleWelcomeDismissed,
                 ToolbarPinnedCommands = toolbarPinnedCommands,
                 EditorKeybindings = editorKeybindings,
                 IndentGuideStyle = root.GetOptionalString("indentGuideStyle") ?? held.IndentGuideStyle,
+                WordNavigation = root.GetOptionalString("wordNavigation") ?? held.WordNavigation,
                 ExplorerHideProblemBadges = root.GetOptionalBoolean("explorerHideProblemBadges")
                     ?? held.ExplorerHideProblemBadges,
                 ExplorerPinPersonalToBottom = explorerPinPersonalToBottom,
@@ -650,13 +737,15 @@ internal sealed partial class EditorSurface : IDisposable
                     ?? held.SmartEnterOmitNextVariable,
                 SmartEnterAutoOnErrorGoto0 = root.GetOptionalBoolean("smartEnterAutoOnErrorGoto0")
                     ?? held.SmartEnterAutoOnErrorGoto0,
-                AutoAlignAsKeywords = root.GetOptionalBoolean("autoAlignAsKeywords") ?? held.AutoAlignAsKeywords,
+                AutoAlignAsKeywords = autoAlignAsKeywords,
                 DeclareVariablePosition = root.GetOptionalString("declareVariablePosition")
                     ?? held.DeclareVariablePosition,
                 CustomThemes = customThemes,
                 HiddenPaneBadges = hiddenPaneBadges,
                 ExplorerFolderAutoCollapse = root.GetOptionalString("explorerFolderAutoCollapse")
                     ?? held.ExplorerFolderAutoCollapse,
+                ExplorerModuleAutoCollapse = root.GetOptionalString("explorerModuleAutoCollapse")
+                    ?? held.ExplorerModuleAutoCollapse,
                 CallStackMode = root.GetOptionalString("callStackMode") ?? held.CallStackMode
             }).Normalized()
         );
